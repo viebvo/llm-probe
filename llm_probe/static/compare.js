@@ -71,7 +71,7 @@ const hlIndex = () => state.hlRuns.findIndex((r) => r.d.run.id === state.cmpPin)
 function markRunCells(root) {
   const head = /(?:^|\s)([A-P]) #\d+$/;
   root.querySelectorAll("table").forEach((t) => {
-    const ths = [...t.querySelectorAll("thead th")], cols = ths.map((th) => { const m = head.exec(th.textContent.trim()); return m ? LETTERS.indexOf(m[1]) : -1; });
+    const ths = t.tHead ? [...t.tHead.rows[0].cells] : [], cols = ths.map((th) => { const m = head.exec(th.textContent.trim()); return m ? LETTERS.indexOf(m[1]) : -1; });
     if (cols.some((i) => i >= 0)) {
       ths.forEach((th, c) => { if (cols[c] >= 0) th.dataset.run = cols[c]; });
       t.querySelectorAll("tbody tr").forEach((tr) => {
@@ -199,7 +199,7 @@ function compareHtml(c, runs) {
   const cols = (metrics) => (state.cmpLayout === "run"
     ? runs.flatMap((r, n) => metrics.map((m) => ({ m, n }))) : metrics.flatMap((m) => runs.map((r, n) => ({ m, n }))));
   const heads = (cs) => cs.map(({ m, n }) => `${m.title} ${runs[n].name}`);
-  const sortOf = (id, cs, first = "prompt", extra = 0) => ({ id, cur: state.cmpSort[id],
+  const sortOf = (id, cs, first = "prompt", extra = 0) => ({ id, scope: "cmp", cur: state.cmpSort[id],
     keys: [first, ...cs.map(({ m, n }) => `${m.f}:${n}`), ...Array(extra).fill(null)] });
   const sorted = (id, items, valueOf) => {
     const st = state.cmpSort[id];

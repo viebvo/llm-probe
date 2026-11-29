@@ -20,7 +20,37 @@ async function renderResponsesNow() {
       `<span class="dim">(${esc(r.run.endpoint)}, ${esc(r.run.started.slice(0, 16).replace("T", " "))})</span>`).join("<br>");
   }
   renderAnswerSelect();
+  renderNonconform(ids);
 }
+// the classification answers of the chosen runs that do not follow the answer format (shown only when the runs have
+// classification prompts); a row opens its prompt below, "Export CSV" downloads the list
+async function renderNonconform(ids) {
+  const box = $("ans-nonconf");
+  if (!ids.length) { box.hidden = true; return; }
+  const key = ids.join(",");
+  box.dataset.runs = key;
+  let d;
+  try { d = await api("/api/nonconform?runs=" + key); } catch (e) { box.hidden = true; return; }
+  if (box.dataset.runs !== key) return;  // the run selection changed while loading
+  box.hidden = !d.checked;
+  if (!d.checked) return;
+  const n = d.rows.length, cut = (t, k) => (t.length > k ? t.slice(0, k) + " ..." : t);
+  box.querySelector("summary").innerHTML = `Non-conforming classification answers: <b>${n}</b> of ${d.checked}` +
+    (n ? ` · <a href="/api/nonconform?runs=${key}&amp;format=csv" download>Export CSV</a>` : "");
+  box.querySelector(".nc-body").innerHTML = !n ? '<p class="dim">Every classification answer follows the answer format.</p>' :
+    '<table><thead><tr><th>Run</th><th class="l">Prompt</th><th class="l">Images</th><th>Rep</th><th class="l">Reason</th><th class="l">Answer</th></tr></thead><tbody>' +
+    d.rows.map((x) => `<tr class="click" data-prompt="${esc(x.prompt)}"><td>#${x.run}</td><td class="l" title="${esc(x.prompt)}">${esc(x.name)}${x.lang ? ` <span class="dim">${esc(x.lang)}</span>` : ""}</td>` +
+      `<td class="l">${esc(x.images.join(", ") || "-")}</td><td>${x.rep}</td><td class="l">${esc(x.reason)}</td>` +
+      `<td class="l ans" title="${esc(cut(x.text, 2000))}">${esc(cut(x.text.replace(/\s+/g, " "), 120) || "(empty)")}</td></tr>`).join("") + "</tbody></table>";
+  if (n) cfTable(box.querySelector(".nc-body table"), { key: "nonconform", noun: "answers" });
+}
+$("ans-nonconf").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr[data-prompt]");
+  if (!tr) return;
+  const sel = $("ans-prompt"), pid = tr.dataset.prompt;
+  if (![...sel.options].some((o) => o.value === pid)) { $("ans-filter").value = ""; state.ansSet = null; renderAnsSet(); applyAnsFilter(); }
+  if ([...sel.options].some((o) => o.value === pid)) { sel.value = pid; sel.size = 1; renderAnswers(); $("ans-question").scrollIntoView({ block: "nearest" }); }
+});
 function renderAnswerSelect() {
   if (!state.answers) {
     state.ansOptions = [];
@@ -44,7 +74,7 @@ function renderAnswerSelect() {
 state.ansSet = null;
 function renderAnsSet() {
   const all = state.ansOptions || [], box = $("ans-set"), list = box.querySelector(".tlist");
-  const groups = ["quality", "reliability", "performance"].filter((g) => all.some(([, id]) => promptGroup(id) === g));
+  const groups = ["quality", "truth_faith", "performance"].filter((g) => all.some(([, id]) => promptGroup(id) === g));
   list.innerHTML = '<div class="presets">' + ["all", "none", ...groups].map((g) => `<a href="#" data-preset="${g}">${g === "performance" ? "speed" : g}</a>`).join(" · ") + "</div>" +
     all.map(([name, id]) => `<label title="${esc(id)}"><input type="checkbox" value="${esc(id)}"${!state.ansSet || state.ansSet.has(id) ? " checked" : ""}>${esc(name)}</label>`).join("");
   box.querySelector("summary").textContent = !all.length ? "no runs chosen" : state.ansSet ? `${[...state.ansSet].filter((id) => all.some(([, x]) => x === id)).length} of ${all.length} prompts` : `all ${all.length} prompts`;

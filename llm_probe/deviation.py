@@ -16,7 +16,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 
-from .check import strip_thinking
+from .check import parse_code, strip_thinking
 
 
 @dataclass
@@ -61,7 +61,7 @@ RULES = {
 def rule_violations(code: str, api: list[str]) -> list[str]:
     """Rules broken by the module (keys of RULES with a detail); code that does not parse breaks all."""
     try:
-        tree = ast.parse(code)
+        tree = parse_code(code)
     except SyntaxError as e:
         return [f"syntax: {e.msg} (line {e.lineno})"]
     out = []

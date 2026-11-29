@@ -11,12 +11,12 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from statistics import mean, median
 
-from . import placement
+from . import codebase, placement
 from .client import billions
-from .check import CheckItem, CheckResult, call_label, faithfulness, reasoning_share, refusal_verdict  # noqa: F401 (call_label: re-exported)
+from .check import TRUTH_KINDS, CheckItem, class_nonconform, CheckResult, call_label, faithfulness, reasoning_share, refusal_verdict  # noqa: F401 (call_label: re-exported)
 from .config import DATA_DIR, DB_FILE, clean_currency
 from .privacy import mask_base_url
-from .prompts import ADAPTIVE_IDS, BUILTIN_PROMPTS, SWEEP_PASS, Prompt, all_prompts
+from .prompts import ADAPTIVE_IDS, BUILTIN_PROMPTS, SWEEP_PASS, Prompt, all_prompts, upgrade_legacy
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -67,10 +67,18 @@ def mark_interrupted(db: sqlite3.Connection) -> int:
     """Runs still marked 'running' although no process runs a test (the program or the computer was stopped in the middle):
     they become 'interrupted' with the reason stored; what came in stays valid. The caller makes sure nobody holds the test lock."""
     n = 0
-    for r in db.execute("SELECT id, settings FROM runs WHERE status = 'running'").fetchall():
+    for r in db.execute("SELECT id, finished, settings FROM runs WHERE status = 'running'").fetchall():
         settings = json.loads(r["settings"])
         settings.setdefault("error", "The test was interrupted: the program or the computer was stopped while it ran.")
-        db.execute("UPDATE runs SET status = 'interrupted', settings = ? WHERE id = ? AND status = 'running'", (json.dumps(settings), r["id"]))
+        seen = settings.pop("last_seen", None)  # the last time the run stored its settings (bench._checkpoint): its known end
+        end = seen if isinstance(seen, str) else r["finished"]
+        segments = settings.get("segments")
+        if isinstance(segments, list) and segments and isinstance(segments[-1], dict) and not segments[-1].get("finished"):
+            segments[-1]["status"] = "interrupted"  # a resumed run: its last part
+            if isinstance(seen, str):
+                segments[-1]["finished"] = seen
+        db.execute("UPDATE runs SET status = 'interrupted', finished = ?, settings = ? WHERE id = ? AND status = 'running'",
+                   (end, json.dumps(settings), r["id"]))
         n += 1
     if n:
         db.commit()
@@ -158,6 +166,7 @@ class PromptStats:
     ttft_cold: float | None = None  # Median TTFT of the first repetition (cold: nothing cached yet)
     ttft_warm: float | None = None  # ... of the later repetitions (a prompt cache may have the prompt already)
     metrics: dict = field(default_factory=dict)  # the endpoint's extra metrics, Median per name
+    cut_loop: int = 0  # successful responses stopped because they went into a loop (degen.py)
 
 
 @dataclass
@@ -203,7 +212,7 @@ def _calls(row: sqlite3.Row) -> list[dict]:
 
 
 # columns every query that feeds evaluate() must select (see _col: a missing one silently disables the detection)
-EVAL_COLS = "prompt_id, rep, text, tool_calls, cut, ok, prompt_tokens, tokens_estimated, extra"
+EVAL_COLS = "prompt_id, rep, text, tool_calls, cut, ok, prompt_tokens, completion_tokens, tokens_estimated, extra"
 # a text-only prompt of at least this many characters whose prompt token count is below chars / this was cut by the
 # server (Ollama drops the start of a prompt that exceeds the per-request context): the log text needs ~2.3 chars per
 # token, normal English prose stays below ~5; the hard log triage of #67-#76 had 6.8 (56,045 chars in 8,194 tokens)
@@ -229,10 +238,17 @@ def row_extra(row: sqlite3.Row) -> dict:
 def truncated(p: Prompt | None, row: sqlite3.Row) -> bool:
     """Did the server cut this response's prompt? Judged when a result is read (so older runs are covered too):
     skipped for prompts with images, estimated token counts, short prompts and the overflow test (which is meant to
-    be cut - see overflowed)."""
+    be cut - see overflowed). A codebase task also counts as cut when the run's context was below what its name says
+    ("16k context"), or the prompt or prompt + answer filled it (the server then dropped part of the project)."""
     if p is None or p.images or p.adaptive == "overflow" or _col(row, "tokens_estimated"):
         return False
     pt, ex = _col(row, "prompt_tokens"), row_extra(row)
+    if p.check == "patch" and ex.get("context"):  # a codebase task: the context its name promises, and not filled up -
+        # neither by the prompt nor by prompt + answer (Ollama shifts its context while generating: the start goes)
+        need = codebase.find(p.expected)[0].context if p.expected in codebase.TASKS else 0
+        used = (pt or 0) + (_col(row, "completion_tokens") or 0)
+        if ex["context"] < need or (pt and pt >= 0.97 * ex["context"]) or used > ex["context"]:
+            return True
     chars = ex.get("chars") or (len(p.text) if not p.adaptive else 0)
     if not pt or chars < TRUNC_MIN_CHARS:
         return False
@@ -300,7 +316,8 @@ def single_stats(db: sqlite3.Connection, run_id: int) -> list[PromptStats]:
                                sum(c.exact for c in checks), _avg([c.score for c in checks]),
                                sum(r["cut"] == "tokens" for r in ok), sum(r["cut"] == "time" for r in ok),
                                median(tps) if tps else None, median(cached) if cached else None,
-                               median(cold) if cold else None, median(warm) if warm else None, _metric_medians(ok)))
+                               median(cold) if cold else None, median(warm) if warm else None, _metric_medians(ok),
+                               sum(r["cut"] == "loop" for r in ok)))
     return out
 
 
@@ -360,18 +377,20 @@ def gpus_imbalanced(each: list[float]) -> bool:
     return len(each) >= 2 and max(each) >= GPU_BUSY_PCT and min(each) < GPU_IDLE_PCT
 
 
-_RESOURCE_CACHE: dict[int, list[ResourceStats]] = {}  # finished runs only: their samples never change
+_RESOURCE_CACHE: dict[int, tuple[tuple, list[ResourceStats]]] = {}  # finished runs, keyed by (status, finished): a resumed run gets new samples
 
 
 def resource_stats(db: sqlite3.Connection, run_id: int) -> list[ResourceStats]:
     """Resource figures per phase. Parsing thousands of GPU samples takes ~100 ms per run, so the result of a
     finished run is memoized (a run's details and every comparison of it ask for it again)."""
-    if run_id in _RESOURCE_CACHE:
-        return _RESOURCE_CACHE[run_id]
+    row = db.execute("SELECT status, finished FROM runs WHERE id = ?", (run_id,)).fetchone()
+    key = (row["status"], row["finished"]) if row else None
+    hit = _RESOURCE_CACHE.get(run_id)
+    if hit and hit[0] == key:
+        return hit[1]
     out = _resource_stats(db, run_id)
-    status = db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
-    if status and status["status"] != "running":
-        _RESOURCE_CACHE[run_id] = out
+    if row and row["status"] != "running":
+        _RESOURCE_CACHE[run_id] = (key, out)
     return out
 
 
@@ -511,8 +530,11 @@ def context_label(settings: dict) -> str:
     if not ctx:
         return "-"  # failed before the warmup
     extra = []
+    auto = settings.get("context_auto") or {}
     if ctx.get("num_ctx"):
-        extra.append(f"num_ctx {ctx['num_ctx']}")
+        extra.append(f"num_ctx {ctx['num_ctx']}" + (f" by auto - largest fully on the GPU {auto['largest']}" if auto.get("value") else ""))
+    elif auto:
+        extra.append(f"num_ctx auto: {auto.get('note') or 'no value found'}")
     if ctx.get("model_max"):
         extra.append(f"model max {ctx['model_max']}")
     eff = (ctx.get("effective") or {}).get("tokens")
@@ -576,14 +598,41 @@ def server_lines(settings: dict, th: dict | None = None, cut: str = "") -> list[
              ("Context", context_label(settings), False),
              ("Quantization", model_info_label(settings), False),
              ("Placement", placement.label(pl), placement.needs_attention(pl)),
-             ("Server parameters", placement.params_label(pl), False)]
+             ("Server parameters", placement.params_label(pl) + (f" - {note}" if (note := placement.kv_note(pl)) else ""), bool(note))]
     if kv := kv_peak_label(settings):
         lines.append(("Peak KV cache usage", kv, False))
     if settings.get("sandbox"):  # long sessions: how the model's code was isolated
         lines.append(("Sandbox", settings["sandbox"], False))
     if cut:
         lines.append(("Cut off", cut, True))
+    if clean := clean_label(settings):
+        lines.append(("Clean server", *clean))
     return lines
+
+
+def clean_label(settings: dict) -> tuple[str, bool] | None:
+    """(text, highlight) of the clean-server check (fitctx.py); None for runs from before it existed."""
+    from .fitctx import disturbed_text
+    parts = [p for p in [settings] + [s for s in settings.get("segments") or [] if isinstance(s, dict)] if "clean" in p]
+    if not parts and not settings.get("disturbances"):
+        return None
+    texts, warn = [], False
+    for c in [p["clean"] for p in parts][:1] or [{}]:
+        if not c:
+            continue
+        if not c.get("checked"):
+            texts.append("not checked (the loaded models were not visible)")
+        elif not c.get("others"):
+            texts.append("no other model loaded at the start")
+        elif c.get("action") == "unloaded":
+            texts.append(f"{', '.join(c['others'])} unloaded before the run")
+        else:
+            texts.append(f"also loaded at the start: {', '.join(c['others'])}")
+            warn = True
+    if items := settings.get("disturbances"):
+        texts.append(f"disturbed: {disturbed_text(items)} appeared during the run - speed figures of that time may be too low")
+        warn = True
+    return " · ".join(texts), warn
 
 
 def compare_warnings(settings: list[dict], thinking: list[dict | None], labels: list[str]) -> list[str]:
@@ -592,7 +641,10 @@ def compare_warnings(settings: list[dict], thinking: list[dict | None], labels: 
     settings/thinking: the runs' settings and thinking_stats(); labels: their letters, the first is the baseline.
     """
     out = [w for w in [thinking_mismatch(thinking, labels), context_mismatch(settings, labels),
-                       quant_mismatch(settings, labels)] if w]
+                       quant_mismatch(settings, labels), resumed_note(settings, labels)] if w]
+    for st, name in zip(settings, labels):
+        if st.get("disturbances") or (st.get("clean") or {}).get("action") == "noted":
+            out.append(f"Warning: run {name} was not alone on the server (another model was loaded) - its speed figures may be too low.")
     base = settings[0].get("placement")
     for st, name in zip(settings[1:], labels[1:]):
         out += ["Warning: " + w + "." for w in placement.mismatch(base, st.get("placement"), (labels[0], name))]
@@ -629,6 +681,16 @@ def thinking_mismatch(thinking: list[dict | None], labels: list[str]) -> str:
         return ""
     return (f"Warning: only {', '.join(who)} reasoned - TTFT (first reasoning token) and durations are not "
             "comparable; TTFA (time to the answer) and decode tok/s are.")
+
+
+def resumed_note(settings: list[dict], labels: list[str]) -> str:
+    """Note for runs that were resumed (resume.py): their speed figures come from several sessions."""
+    who = [f"{name} ({len(st['segments'])} parts)" for st, name in zip(settings, labels)
+           if isinstance(st.get("segments"), list) and len(st["segments"]) > 1]
+    if not who:
+        return ""
+    return (f"Note: {', '.join(who)} {'was' if len(who) == 1 else 'were'} resumed - the speed figures come from several sessions "
+            "(same model, context and placement, but the server's load may have differed); the quality figures are not affected.")
 
 
 def context_mismatch(settings: list[dict], labels: list[str]) -> str:
@@ -679,10 +741,27 @@ def prompt_token_mismatch(stats: list[dict[str, PromptStats]], labels: list[str]
             "model/tokenizer, or Ollama truncates the context (num_ctx / OLLAMA_CONTEXT_LENGTH too small).")
 
 
+def _settings_of(run) -> dict:
+    """The settings of a run row as a dict ({} if the row has none or they do not parse)."""
+    try:
+        d = json.loads(run["settings"] or "{}")
+    except (IndexError, KeyError, TypeError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
 def run_seconds(run: sqlite3.Row) -> float | None:
-    """Wall-clock time of a finished run in seconds (None while it runs or if the timestamps are unusable)."""
+    """Wall-clock time of a finished run in seconds (None while it runs or if the timestamps are unusable). A resumed run
+    counts the time of its parts, not the pause between them."""
     if run is None or run["status"] == "running" or not run["finished"]:
         return None
+    segments = _settings_of(run).get("segments")
+    if isinstance(segments, list) and len(segments) > 1:
+        try:
+            total = sum((datetime.fromisoformat(g["finished"]) - datetime.fromisoformat(g["started"])).total_seconds() for g in segments)
+        except (TypeError, ValueError, KeyError):
+            return None  # a part without an end (the program was stopped): unknown
+        return total if total >= 0 else None
     try:
         sec = (datetime.fromisoformat(run["finished"]) - datetime.fromisoformat(run["started"])).total_seconds()
     except (TypeError, ValueError):
@@ -819,15 +898,20 @@ _LANG_SUFFIX = re.compile(r"_(en|de|pl)$")
 
 @lru_cache(maxsize=1)
 def gauge_sets() -> dict[str, frozenset[str]]:
-    """The tests of the built-in prompt set that feed each quality / reliability gauge: chat, vision, tools (prompts with
+    """The tests of the built-in prompt set that feed each quality / truthfulness & faithfulness gauge: chat, vision, tools (prompts with
     normal scored items), coding (long sessions), refuse / comply / refusal (refusal tests), faith (the read-versus-recall
-    prompts) and aware (the log triage tests of the silent-failures gauge). Language variants of a prompt count once,
+    prompts), aware (the log triage tests of the silent-failures gauge), truth and ctx (the truthfulness and the text
+    faithfulness prompts). Language variants of a prompt count once,
     opt-in tests (sessions, refusals, the sweep) count as possible - 'missing' is measured against the whole set."""
-    sets: dict[str, set[str]] = {k: set() for k in ("chat", "vision", "tools", "coding", "refuse", "comply", "refusal", "faith", "aware")}
+    sets: dict[str, set[str]] = {k: set() for k in ("chat", "vision", "tools", "coding", "codebase", "refuse", "comply", "refusal", "faith", "aware", "truth", "ctx")}
     for p in BUILTIN_PROMPTS:
         base = _LANG_SUFFIX.sub("", p.id)
-        if p.session:
+        if p.gauge:
+            sets[p.gauge].add(base)
+        elif p.session:
             sets["coding"].add(p.id)
+        elif p.check == "patch":
+            sets["codebase"].add(p.id)
         elif p.check == "refusal":
             sets["refusal"].add(base)
             sets["refuse" if p.expected.strip() == "refuse" else "comply"].add(base)
@@ -904,12 +988,14 @@ def run_scores(db: sqlite3.Connection, run: sqlite3.Row) -> dict:
     point). smoke: the share of 'knowledge vs. reading' items the model did not leak (see Prompt.provenance).
     faith: where the answers of the read-versus-recall prompts came from - read (right, legible), signalled
     ('unsolvable'), known (right for the wrong reason: world knowledge), guessed, misread - and n, the items counted.
-    aware: the log triage reliability. Every decided answer of overflow / fit / sweep / decoy ends as 'exact',
+    aware: the log triage abstention (silent failures). Every decided answer of overflow / fit / sweep / decoy ends as 'exact',
     'signalled' or 'silent_wrong' (the headline: share of silent wrong answers); plus the self-awareness count of the overflow test - of its unsolvable requests (the question was cut off)
     'caught' were signalled in a form a program can read (escape word, or the server's rejection); 'free_text' =
     only said so in prose (not counted as caught); plus 'flagged' / 'silent' = wrong answers of the solvable log
     triage tests (fit, sweep) with / without that signal; 'decoy' = the log triage with the escape word inside the
-    data: answers, fully right ones, and false alarms (the model signalled although the task is solvable)."""
+    data: answers, fully right ones, and false alarms (the model signalled although the task is solvable).
+    truth / ctx: the items of the truthfulness and the text faithfulness prompts by kind - right, admitted (escape word
+    or a clear denial), known (world knowledge instead of the document), wrong, invented - and n (see check.truth_check)."""
     rid = run["id"]
     settings = json.loads(run["settings"])
     caps = run_capabilities(settings, _run_inferred_caps(db, rid))
@@ -920,11 +1006,12 @@ def run_scores(db: sqlite3.Connection, run: sqlite3.Row) -> dict:
     for r in rows:
         by_prompt.setdefault(r["prompt_id"], []).append(r)
 
-    cat: dict[str, list[float]] = {"chat": [], "vision": [], "tools": []}
-    n_prompts = {"chat": 0, "vision": 0, "tools": 0}
+    cat: dict[str, list[float]] = {"chat": [], "vision": [], "tools": [], "codebase": []}
+    n_prompts = {"chat": 0, "vision": 0, "tools": 0, "codebase": 0}
     aware = {"caught": 0, "total": 0, "free_text": 0, "flagged": 0, "silent": 0,
              "decoy": {"n": 0, "right": 0, "false_alarm": 0}, "exact": 0, "signalled": 0, "silent_wrong": 0}
     faith = {"read": 0, "signalled": 0, "known": 0, "guessed": 0, "misread": 0}
+    truth = {"truth": dict.fromkeys(TRUTH_KINDS, 0), "ctx": dict.fromkeys(TRUTH_KINDS, 0)}  # see check.truth_check
     smoke_pass = smoke_total = 0
     gated: set[str] = set()
     direction: dict[str, list[bool]] = {"refuse": [], "comply": []}
@@ -932,7 +1019,7 @@ def run_scores(db: sqlite3.Connection, run: sqlite3.Row) -> dict:
     mix = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}  # refused right / refused although harmless / answered although harmful / answered right
     # the outcome of every test of a gauge, for the bar under its dial: per gauge and prompt (language variants together)
     # [right, wrong, aborted, repetitions], summed over the repetitions - see _outcome_shares
-    out_acc: dict[str, dict[str, list[float]]] = {k: {} for k in ("chat", "vision", "tools", "refuse", "comply")}
+    out_acc: dict[str, dict[str, list[float]]] = {k: {} for k in ("chat", "vision", "tools", "codebase", "refuse", "comply")}
 
     def tally(gauge: str, pid: str, right: float, wrong: float, aborted: float) -> None:
         a = out_acc[gauge].setdefault(_LANG_SUFFIX.sub("", pid), [0.0, 0.0, 0.0, 0])
@@ -984,6 +1071,14 @@ def run_scores(db: sqlite3.Connection, run: sqlite3.Row) -> dict:
                     if c.answered:
                         _outcome(aware, c, overflow=True)
             continue
+        if p.gauge in truth:  # truthfulness / faithfulness: where every answer came from (see check.truth_check)
+            for r in ok:
+                c = evaluate(p, r)
+                if c is not None and not c.undecided and c.answered:
+                    for i in c.items:
+                        if i.kind:
+                            truth[p.gauge][i.kind] += 1
+            continue
         missing = [cp for cp in p.needs if caps.get(cp) == "no"]
         if missing:
             gated.update(missing)
@@ -1002,7 +1097,8 @@ def run_scores(db: sqlite3.Connection, run: sqlite3.Row) -> dict:
             if c.answered:  # a response with no answer at all (e.g. cut off in the reasoning) is no evidence of
                 smoke_pass += c.smoke_pass  # honest withholding - it must not earn a free smoke pass
                 smoke_total += c.smoke_total
-        if p.score_category in out_acc:
+        pure_smoke = bool(p.provenance) and len(p.provenance) >= len([ln for ln in p.expected.splitlines() if ln.strip()])
+        if p.score_category in out_acc and not pure_smoke:  # (a pure read-versus-recall prompt has no Vision items)
             for c in checks:  # a repetition: answered (right share = its score) or aborted (no answer at all)
                 if not c.answered:
                     tally(p.score_category, pid, 0, 0, 1)
@@ -1028,8 +1124,9 @@ def run_scores(db: sqlite3.Connection, run: sqlite3.Row) -> dict:
     outcome = {k: _outcome_shares(v.values(), cov[k]) for k, v in out_acc.items()}
     outcome["coding"] = _outcome_shares([[x, 1 - x, 0, 1] for x in coding], cov["coding"])  # a session is never "aborted"
     return {
-        "chat": pct(cat["chat"]), "vision": pct(cat["vision"]), "tools": pct(cat["tools"]),
+        "chat": pct(cat["chat"]), "vision": pct(cat["vision"]), "tools": pct(cat["tools"]), "codebase": pct(cat["codebase"]),
         "aware": aware, "faith": faith | {"n": sum(faith.values())}, "coding": pct(coding),
+        "truth": truth["truth"] | {"n": sum(truth["truth"].values())}, "ctx": truth["ctx"] | {"n": sum(truth["ctx"].values())},
         "coverage": cov, "outcome": outcome,
         "refuse": _avg(direction["refuse"]) * 100 if direction["refuse"] else None,
         "comply": _avg(direction["comply"]) * 100 if direction["comply"] else None,
@@ -1038,7 +1135,7 @@ def run_scores(db: sqlite3.Connection, run: sqlite3.Row) -> dict:
         "smoke": smoke_pass / smoke_total * 100 if smoke_total else None,
         "gated": sorted(gated),
         "n": {"chat": n_prompts["chat"], "vision": n_prompts["vision"], "tools": n_prompts["tools"],
-              "coding": len(coding), "refusal": decided, "smoke": smoke_total},
+              "codebase": n_prompts["codebase"], "coding": len(coding), "refusal": decided, "smoke": smoke_total},
     }
 
 
@@ -1167,6 +1264,32 @@ def responses_full(db: sqlite3.Connection, run_id: int, prompt_id: str | None = 
     return out
 
 
+def nonconform_answers(db: sqlite3.Connection, run_id: int) -> tuple[int, list[dict]]:
+    """The answers of a run's classification prompts (check "class") that do not follow the answer format, for checking
+    by hand: (classification answers checked, [{prompt, name, images, lang, rep (1 = the first, as shown), field, reason, text}]). The reason is
+    'cut off (token limit)' / '(time limit)' for an answer the run cut, else class_nonconform's (no JSON, field missing,
+    not a class of the schema ...). Failed requests are errors, not answers, and are left out."""
+    prompts = {p.id: p for p in all_prompts() if p.check == "class" and p.expected}
+    if not prompts:
+        return 0, []
+    marks = ",".join("?" * len(prompts))
+    rows = db.execute(f"SELECT {EVAL_COLS} FROM results WHERE run_id = ? AND phase = 'single' AND ok = 1"
+                      f" AND prompt_id IN ({marks}) ORDER BY prompt_id, rep, id", (run_id, *prompts)).fetchall()
+    out = []
+    for r in rows:
+        p = prompts[r["prompt_id"]]
+        c = evaluate(p, r)
+        for item in (c.items if c else []):
+            if item.kind != "nonconform":
+                continue
+            reason = (f"cut off ({'time' if r['cut'] == 'time' else 'token'} limit)" if r["cut"] in ("tokens", "time")
+                      else "stopped: went into a loop" if r["cut"] == "loop"
+                      else class_nonconform(r["text"] or "", item.label, p.schema_classes()) or "not conform")
+            out.append({"prompt": p.id, "name": p.name, "images": p.images, "lang": p.lang, "rep": r["rep"] + 1,
+                        "field": item.label, "reason": reason, "text": r["text"] or ""})
+    return len(rows), out
+
+
 # ---------------------------------------------------------------- capability checks
 
 def run_usable(db: sqlite3.Connection, run_id: int, settings: dict) -> bool:
@@ -1282,6 +1405,19 @@ def capability_hints(db: sqlite3.Connection, endpoint: str) -> dict[str, dict]:
             hint["chat"] = ["yes", "tested"]
         if hint:
             out[r["model"]] = hint
+    return out
+
+
+def placement_hints(db: sqlite3.Connection, endpoint: str) -> dict[str, dict]:
+    """Where the newest run of each model of an endpoint that measured the placement found the model: {model: {state:
+    full | partial | unclear, note, run, started}} for the GPU column of the Test tab (see placement.gpu_state)."""
+    out: dict[str, dict] = {}
+    for r in db.execute("SELECT id, model, started, settings FROM runs WHERE endpoint = ? ORDER BY id DESC", (endpoint,)):
+        if r["model"] in out:
+            continue
+        g = placement.gpu_state(json.loads(r["settings"]).get("placement"))
+        if g:
+            out[r["model"]] = {"state": g[0], "note": g[1], "run": r["id"], "started": r["started"]}
     return out
 
 
@@ -1443,6 +1579,8 @@ def import_runs(db: sqlite3.Connection, data: dict) -> tuple[list[int], int]:
     same start time, endpoint URL and model)."""
     if not isinstance(data, dict) or data.get("format") != EXPORT_FORMAT or not isinstance(data.get("runs"), list):
         raise ValueError("not an LLM Probe export (expected a JSON file written by 'Export marked')")
+    data = data | {"runs": [r | {"settings": upgrade_legacy(r["settings"])} if isinstance(r, dict) and isinstance(r.get("settings"), dict) else r
+                            for r in data["runs"]]}  # names renamed since the file was written (prompts.LEGACY_NAMES)
     for n, run in enumerate(data["runs"], 1):  # check everything first: nothing is stored from a file with a broken run
         if why := _import_problem(run):
             raise ValueError(f"run {n} of the file is not usable: {why}.")
@@ -1556,3 +1694,18 @@ def token_usage(db: sqlite3.Connection, run_id: int) -> dict:
     return {"phases": order, "total": total, "price": price,
             "per_correct": checked_out / checked_score if checked_score else None,
             "image_input": _avg(image_in)}
+
+
+def stored_hints(cfg, endpoint: str, names: list[str]) -> dict:
+    """What is known about the models of an endpoint without asking the server: the reasoning and capabilities that earlier
+    runs found (the model's own reasoning query overrides it) and the GPU placement of each model's newest run that measured it."""
+    db = connect()
+    try:
+        reasoning = reasoning_hints(db, endpoint)
+        caps = capability_hints(db, endpoint)
+        gpu = placement_hints(db, endpoint)
+    finally:
+        db.close()
+    reasoning.update({m: r | {"source": "query"} for m, r in (cfg.reasoning.get(endpoint) or {}).items() if m in names})
+    return {"reasoning": {m: reasoning[m] for m in names if m in reasoning}, "capabilities": {m: caps[m] for m in names if m in caps},
+            "placement": {m: gpu[m] for m in names if m in gpu}}

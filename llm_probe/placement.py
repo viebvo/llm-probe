@@ -240,6 +240,9 @@ def label(p: dict | None) -> str:
     return " · ".join(parts) or "-"
 
 
+CUDA_OVERHEAD_MIB = 512  # what nvidia-smi may show per GPU beyond the model itself (CUDA context, buffers)
+
+
 def doubt(p: dict) -> str:
     """Why the server's own placement figures look implausible ('' = nothing odd): the VRAM it reports against what
     nvidia-smi sees (SSH), or, without monitoring, against the size of the model file. Some servers stream parts of the model
@@ -251,7 +254,8 @@ def doubt(p: dict) -> str:
     gpus = p.get("ssh", {}).get("gpus") or []
     if gpus and all(g.get("mib") is not None for g in gpus):
         seen, said = sum(g["mib"] for g in gpus), vram / 2**20
-        if seen < 0.5 * said or seen > 2 * said:
+        # nvidia-smi also counts the CUDA context of every GPU (a few hundred MiB), which alone doubles a tiny model
+        if seen < 0.5 * said or seen > 2 * said + CUDA_OVERHEAD_MIB * len(gpus):
             return f"the server reports {said / 1024:.1f} GB in VRAM, nvidia-smi shows {seen / 1024:.1f} GB"
     elif file_size and size and vram >= 0.995 * size and file_size > 1.5 * vram:
         return f"the server says 100% GPU with {vram / 2**30:.1f} GB, but the model file is {file_size / 2**30:.1f} GB (parts may be streamed from disk)"
@@ -268,6 +272,21 @@ def offload_note(p: dict | None) -> str:
     if offload := _offload_gb(p):
         return f"CPU offload {offload:g} GB"
     return ""
+
+
+def gpu_state(p: dict | None) -> tuple[str, str] | None:
+    """Whether the model sat completely on the GPU, for the model list: ('full', label) = 100 % GPU; ('partial', why) = a part
+    ran on the CPU; ('unclear', why) = the server's figures look implausible (see doubt) or the offload is not known
+    (vLLM without its command line); None = nothing measured."""
+    if not p or label(p) == "-":
+        return None
+    if note := offload_note(p):
+        return "partial", ("CPU only" if (cpu_share(p) or 0) >= 0.995 else note)
+    if p.get("doubt"):
+        return "unclear", p["doubt"]
+    if cpu_share(p) is None:
+        return "unclear", "the server does not say whether part of the model is offloaded to the CPU"
+    return "full", label(p)
 
 
 def needs_attention(p: dict | None) -> bool:
@@ -301,6 +320,16 @@ def params(p: dict | None) -> dict[str, str]:
         if raw.get(key) not in (None, "", "None") and name not in out:
             out[name] = str(raw[key])
     return out
+
+
+def kv_note(p: dict | None) -> str:
+    """A warning when the server keeps its KV cache in 4 bits ('' otherwise). It saves memory but can hurt the answers
+    noticeably - on a 2x RTX 2080 Ti server qwen2.5:7b answered only garbage with q4_0 and normally with q8_0, the usual choice."""
+    kv = [str(v).lower() for k, v in params(p).items() if k.startswith("KV")]
+    if any(v.startswith(("q4", "iq4", "q3", "q2")) for v in kv):
+        return ("KV cache in 4 bits or less (" + "/".join(dict.fromkeys(kv)) + "): it can hurt the answers noticeably, some models "
+                "answer only garbage - q8_0 is the usual choice (Ollama: OLLAMA_KV_CACHE_TYPE)")
+    return ""
 
 
 def params_label(p: dict | None) -> str:

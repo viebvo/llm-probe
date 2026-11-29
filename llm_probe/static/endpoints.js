@@ -52,6 +52,7 @@ async function loadConfig() {
     `${e.ssh_host ? "yes" : "-"}</td></tr>`).join("") ||
     '<tr><td colspan="4" class="dim">No endpoints yet - fill in the form and save.</td></tr>';
   tb.querySelectorAll("tr[data-name]").forEach((tr) => tr.addEventListener("click", () => editEndpoint(tr.dataset.name)));
+  cfTable($("ep-table"), { key: "endpoints", noun: "endpoints" });
   const sel = $("t-ep");
   const before = sel.value || recall("endpoint") || "";
   fillSelect(sel, state.cfg.endpoints.map((e) => [`${e.name} (${e.kind})`, e.name]), "Select endpoint", false);

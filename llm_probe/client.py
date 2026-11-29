@@ -18,6 +18,7 @@ import httpx
 
 from .check import answer_offset
 from .config import Endpoint
+from .degen import LoopWatch
 
 
 DeltaCallback = Callable[[str, str], None]  # (content, reasoning) of one stream chunk
@@ -40,7 +41,8 @@ class RequestResult:
     error: str = ""
     started_at: float = 0.0  # time.monotonic() when sent
     finish_reason: str = ""
-    limit: str = ""  # the response was cut off: "tokens" = at max_tokens, "time" = at the time limit
+    limit: str = ""  # the response was cut off: "tokens" = at max_tokens, "time" = at the time limit, "loop" = stopped
+    # because the answer or the reasoning went into a loop (see degen.py)
     chunks: int = 0  # stream chunks with output
     tool_calls: list[dict] = field(default_factory=list)  # [{"name", "arguments"}]; arguments a dict if valid JSON
     marks: list[float] = field(default_factory=list, repr=False)  # monotonic arrival time per chunk (internal)
@@ -359,6 +361,16 @@ def _finish(res: RequestResult, parts: list[str], reasoning: list[str], chunks: 
     return res
 
 
+def schema_fields(ep: Endpoint, schema: dict) -> dict:
+    """The request fields that ask for an answer following a JSON schema (structured output): Ollama's native `format`, else
+    the OpenAI-style `response_format`. Empty schema = nothing."""
+    if not schema:
+        return {}
+    if uses_native_api(ep):
+        return {"format": schema}
+    return {"response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema, "strict": True}}}
+
+
 def uses_native_api(ep: Endpoint) -> bool:
     """Requests go to Ollama's native /api/chat instead of the OpenAI-compatible API (see module docstring)."""
     return bool(ep.ollama_num_ctx)
@@ -380,17 +392,19 @@ async def chat_stream(
     turns: list[dict] | None = None,
     system: str = "",
     extra: dict | None = None,
+    stop_loops: bool = False,
 ) -> RequestResult:
     """Stream one chat completion. on_delta is called after each chunk has been timestamped (live display).
 
     images: (mime type, base64) sent with the prompt; tools: OpenAI function definitions; turns: further turns
     after the prompt (see prompts.Prompt.turns); system: system prompt; extra: further request fields in the
-    format of the API used (see uses_native_api).
+    format of the API used (see uses_native_api); stop_loops: end the request once the answer or the reasoning goes
+    into a loop (limit "loop", see degen.py) instead of waiting for max_tokens or the time limit.
     """
     more = (images or [], tools or [], turns or [], system, extra or {})
     if uses_native_api(ep):
         return await _ollama_stream(client, ep, model, prompt, max_tokens, temperature, timeout, seed, on_delta,
-                                    thinking, *more)
+                                    thinking, *more, stop_loops=stop_loops)
     payload = {
         "model": model,
         "messages": _messages(prompt, more[0], more[2], native=False, system=system),
@@ -402,6 +416,7 @@ async def chat_stream(
     } | thinking_params(ep, thinking) | ({"tools": tools} if tools else {})
     _merge(payload, more[4])
     res = RequestResult(ok=False)
+    watch = LoopWatch() if stop_loops else None
     calls: dict[int, dict] = {}  # streamed tool calls by index: name and argument text arrive in pieces
     parts: list[str] = []
     reasoning: list[str] = []
@@ -441,6 +456,8 @@ async def chat_stream(
                         res.prefill_tps = float(timings["prompt_per_second"])
                     if timings.get("cache_n") is not None:
                         res.cached_tokens = timings["cache_n"]
+                if res.limit == "loop":  # leaving the stream closes the connection: the server stops generating
+                    break
                 for choice in obj.get("choices") or []:
                     delta = choice.get("delta") or {}
                     content = delta.get("content") or ""
@@ -468,6 +485,8 @@ async def chat_stream(
                         reasoning.append(think)
                         if on_delta:
                             on_delta(content, think)
+                        if watch and watch.feed(content, think):
+                            res.limit = "loop"
                     if choice.get("finish_reason"):
                         res.finish_reason = choice["finish_reason"]
     except httpx.TimeoutException as e:
@@ -496,6 +515,7 @@ async def _ollama_stream(
     turns: list[dict],
     system: str,
     extra: dict,
+    stop_loops: bool = False,
 ) -> RequestResult:
     """Native Ollama /api/chat (NDJSON stream) with options.num_ctx; same measurement as chat_stream."""
     payload = {
@@ -506,6 +526,7 @@ async def _ollama_stream(
     } | thinking_params(ep, thinking, native=True) | ({"tools": tools} if tools else {})
     _merge(payload, extra)
     res = RequestResult(ok=False)
+    watch = LoopWatch() if stop_loops else None
     parts: list[str] = []
     reasoning: list[str] = []
     chunks = 0
@@ -551,6 +572,9 @@ async def _ollama_stream(
                     reasoning.append(think)
                     if on_delta:
                         on_delta(content, think)
+                    if watch and watch.feed(content, think):
+                        res.limit = "loop"  # leaving the stream closes the connection: Ollama stops generating
+                        break
                 if obj.get("done"):
                     res.finish_reason = obj.get("done_reason") or ""
                     if obj.get("eval_count") is not None:
@@ -610,7 +634,8 @@ async def context_info(ep: Endpoint, model: str, timeout: float = 10.0) -> dict:
     """Context length the model is actually served with (query after the model has been loaded).
 
     Keys: context (actual, None = unknown), model_max (Ollama: trained maximum), num_ctx (requested, Ollama),
-    others (Ollama: other models loaded at the same time), source, error.
+    others (Ollama: other models loaded at the same time), source, error; Ollama also digest (of the loaded model: the
+    exact weights, which a pull may change under the same name) and server_version - a resumed run compares both.
     """
     info: dict = {"context": None, "model_max": None, "num_ctx": ep.ollama_num_ctx or None, "others": [],
                   "source": ""}
@@ -629,6 +654,12 @@ async def context_info(ep: Endpoint, model: str, timeout: float = 10.0) -> dict:
                 if loaded:
                     info["context"] = loaded.get("context_length")
                     info["source"] = "ollama /api/ps"
+                    info["digest"] = loaded.get("digest") or owm.get("digest") or ""
+                if ep.kind != "openwebui":
+                    try:
+                        info["server_version"] = str((await _get_json(client, ep, f"{ep.native_base}/api/version")).get("version") or "")
+                    except (httpx.HTTPError, ValueError):
+                        pass
                 info["others"] = [m.get("name", "?") for m in ps.get("models", []) if m is not loaded]
                 if ep.kind == "openwebui":  # Open WebUI does not pass /api/show through for prefixed models
                     info["model_max"] = (owm.get("details") or {}).get("context_length")

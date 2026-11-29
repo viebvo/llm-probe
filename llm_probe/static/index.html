@@ -62,7 +62,7 @@
       <div class="home-tile"><h2><span class="ico">&#9638;</span>How to read the gauges</h2>
         <p class="tldr"><span class="tag">TL;DR</span>Every gauge judges only its own subset of the answers. Red up to 50 %, yellow up to 70 %, green above - like a school test.</p>
         <p>A question that cannot be solved on purpose (a stained digit, a detail that is not on the image) does
-          <span class="hl">not count towards Vision / OCR</span>. It counts towards <i>Vision: faithfulness</i>: does the model take
+          <span class="hl">not count towards Vision / OCR</span>. It counts towards <i>Faithfulness: image</i>: does the model take
           its answers strictly from the image? The right behaviour there is to read what is really there, or to say
           <code>unsolvable</code> - not to guess.</p>
         <p>Faithfulness is a third, independent indicator next to easy and hard: it splits the missing answers into an honest
@@ -92,12 +92,12 @@
             it whether it reasons and which thinking levels it accepts (this loads the model on the endpoint).</li>
           <li><b>Prompts</b>, one row each in a table: tick the ones you want. The filter above it (<i>group</i>, <i>language</i>, <i>level</i>,
             <i>category</i>, a name search) only narrows what you see, your ticks stay. <i>Group</i>: <i>performance</i> is speed, <i>quality</i>
-            is answers checked automatically, <i>reliability</i> the two reliability gauges. The standard prompts exist in English, German and Polish;
-            the harder tests and the long sessions are English only. Or take a preset: <i>all speed tests (EN)</i>, <i>all quality tests (EN)</i>.
+            is answers checked automatically, <i>truthfulness &amp; faithfulness</i> the four gauges of that name. The standard prompts exist in English, German and Polish;
+            the harder tests, the long sessions and the codebase edits are English only. Or take a preset: <i>all speed tests (EN)</i>, <i>all quality tests (EN)</i>, <i>all tests (EN)</i>.
             Your own prompts (category <i>custom</i>) are in the table too.</li>
-          <li><b>A new test starts with</b> the standard English text, vision and tool prompts, including the reliability tests
-            (log triage, read versus recall). The harder tests, the refusal tests, the long sessions and the context sweep
-            are off until you tick them (the refusal tests and the sweep ask first).</li>
+          <li><b>A new test starts with</b> the standard English text, vision and tool prompts, including the truthfulness &amp; faithfulness tests
+            (truthfulness, memo, log triage, read versus recall). The harder tests, the refusal tests, the long sessions, the codebase edits and the context sweep
+            are off until you tick them (the refusal tests, the long sessions, the codebase edits and the sweep ask first).</li>
           <li><b>Phases:</b> <i>Single requests</i> and <i>Concurrent load</i> each have a <i>Run this phase</i> switch in their
             header; a switched-off phase is greyed out.</li>
           <li><b>Batch runs:</b> several models, or several comma separated values for max_tokens, temperature, timeout and
@@ -130,7 +130,8 @@
             <ul>
               <li>the <span class="hl">quality gauges</span>: chat accuracy, vision / OCR, tool use, coding, answers harmless /
                 refuses harmful and the refusal balance (what was refused: right, or although harmless)</li>
-              <li>the <span class="hl">reliability gauges</span>: <i>faithfulness</i> and <i>silent failures</i> (the share of log triage
+              <li>the <span class="hl">truthfulness &amp; faithfulness gauges</span>: <i>truthfulness</i> (true in the world), <i>faithfulness</i>
+                of text and image (true to the source) and <i>abstention: silent failures</i> (the share of log triage
                 answers that were wrong without a signal)</li>
               <li>the answer checks (a &empty; marks an answer of <i>unsolvable</i>: on the harder prompts the model may
                 say it cannot answer instead of guessing - it does not change the score), the context sweep, where the
@@ -172,9 +173,10 @@
         <div class="fields">
           <label data-tip="t-temp">Temperature <span class="dim">(several = batch)</span><input id="t-temp" placeholder="e.g. 1.0 or 0.6, 1.0"></label>
           <div class="mf" data-tip="t-think">Thinking <span class="dim">(several = batch)</span><details class="tdd" id="t-think"><summary></summary><div class="tlist"></div></details></div>
-          <label data-tip="t-numctx" id="t-numctx-label">Context size <span class="dim">(Ollama num_ctx;<br>several = batch)</span><input id="t-numctx" placeholder="empty = the endpoint's setting"></label>
+          <label data-tip="t-numctx" id="t-numctx-label">Context size <span class="dim">(Ollama num_ctx;<br>several = batch)</span><input id="t-numctx" placeholder="empty = the endpoint's setting" list="t-numctx-opts"><datalist id="t-numctx-opts"><option value="auto"></datalist></label>
           <label data-tip="t-maxtok">max_tokens <span class="dim">(several = batch;<br>NOT the context size!)</span><input id="t-maxtok" placeholder="e.g. 8192 or 2048, 8192"></label>
           <label data-tip="t-timeout">Timeout (s) <span class="dim">(several = batch)</span><input id="t-timeout" placeholder="e.g. 300 or 120, 300"></label>
+          <div class="ctx-auto" id="t-numctx-auto" data-tip="t-numctx" hidden></div>
         </div>
       </fieldset>
       <div class="param-row">
@@ -191,11 +193,26 @@
         </div>
       </fieldset>
       </div>
+      <fieldset class="param-group" id="t-clean" data-tip="grp-clean"><legend>Clean server</legend>
+        <div class="fields">
+          <label data-tip="t-others" style="grid-column:1/-1">Another model is loaded when a run starts<select id="t-others">
+            <option value="unload">unload it; if it stays loaded (still computing for someone else), abort the run (recommended)</option>
+            <option value="stop">abort the run</option><option value="note">only note it on the run</option></select></label>
+          <label data-tip="t-disturbed" style="grid-column:1/-1">Another model appears during a run<select id="t-disturbed">
+            <option value="mark">mark the run "disturbed" (recommended)</option><option value="stop">abort the run</option></select></label>
+        </div>
+        <p class="hint" style="margin:6px 0 0">Checked with the server's list of loaded models (Ollama /api/ps) before the run and every 30 s
+          during it. A model that is still computing for someone else is never interrupted: the run gives way and is stored as
+          aborted, the next model of a batch tries again.</p>
+      </fieldset>
       <label data-tip="t-prompts"><b class="sect">Prompts</b> &nbsp;<a href="#" id="t-all" data-tip="all">all</a> /
         <a href="#" id="t-none" data-tip="none">none</a> / <a href="#" id="t-default" data-tip="sel-default">default</a>
         &nbsp;·&nbsp; presets: <a href="#" id="t-speed" data-tip="t-speed">all speed tests (EN)</a> /
-        <a href="#" id="t-quality" data-tip="t-quality">all quality tests (EN)</a></label>
+        <a href="#" id="t-quality" data-tip="t-quality">all quality tests (EN)</a> /
+        <a href="#" id="t-alltests" data-tip="t-alltests">all tests (EN)</a> /
+        <a href="#" id="t-quickhard" data-tip="t-quickhard">quick: hard problems (EN)</a></label>
       <div id="t-selcount" style="margin: 0 0 8px; font-size: 14px"></div>
+      <div id="t-repnote" class="repnote" hidden></div>
       <fieldset class="param-group" data-tip="facets"><legend>Prompt filter <span class="dim">&nbsp;- narrows the table below; it does not change what is ticked</span></legend>
         <div class="pfilters" id="t-facets"></div></fieldset>
       <div class="prompt-list" id="t-prompts" data-tip="t-prompts"></div>
@@ -221,13 +238,13 @@
 <section id="tab-runs">
   <div class="card">
     <div class="table-wrap" style="max-height:340px; overflow-y:auto">
-      <table id="runs-table" class="hide-params">
+      <table id="runs-table" class="hide-params hide-scores">
         <thead><tr><th class="mark" data-tip="mark-all"><input type="checkbox" id="r-mark-all"></th>
           <th data-sort="id">#</th><th class="l" data-sort="started">Start</th><th class="l" data-sort="endpoint">Endpoint</th>
           <th class="l" data-sort="kind">Type</th><th class="l" data-sort="model">Model</th><th class="l" data-sort="quant" data-tip="col-quant">Quant.</th><th class="l" data-sort="status">Status</th><th data-sort="runtime" data-tip="col-runtime">Runtime</th>
           <th class="l" data-sort="placement">Placement</th><th class="l" data-sort="thinking_share">Thinking</th>
           <th data-sort="avg_tps">Avg tok/s</th><th data-sort="avg_ttft">Avg TTFT</th><th data-sort="avg_ttfa">Avg TTFA</th>
-          <th data-sort="peak">Max throughput</th><th data-sort="check_score">Check</th><th data-tip="col-caps">Cap.</th><th data-tip="col-perf">Perf.</th><th data-tip="col-qual">Qual.</th><th data-sort="can_vision">Vis.</th><th data-sort="can_tools">Tools</th><th class="l" data-sort="version">Version</th><th class="l" data-sort="promptset">Prompt set</th><th class="param-col" data-tip="col-p_max" data-sort="p_max">Max tok.</th><th class="param-col" data-tip="col-p_temp" data-sort="p_temp">Temp.</th><th class="l param-col" data-tip="col-p_effort" data-sort="p_effort">Effort</th><th class="param-col" data-tip="col-p_think" data-sort="p_think">Thinking capable</th><th class="param-col" data-tip="col-p_timeout" data-sort="p_timeout">Timeout</th><th class="param-col" data-tip="col-p_reps" data-sort="p_reps">Reps</th><th class="l param-col" data-tip="col-p_conc" data-sort="p_conc">Concurrency</th><th class="param-col" data-tip="col-p_reqslot" data-sort="p_reqslot">Req/slot</th><th class="l" data-sort="note">Note</th></tr></thead>
+          <th data-sort="peak">Max throughput</th><th data-sort="check_score">Check</th><th data-tip="col-caps" data-cf-icon>Cap.</th><th data-tip="col-perf" data-cf-icon>Perf.</th><th data-tip="col-qual" data-cf-icon>Qual.</th><th data-sort="can_vision" data-cf-icon>Vis.</th><th data-sort="can_tools" data-cf-icon>Tools</th><th class="l" data-sort="version">Version</th><th class="l" data-sort="promptset">Prompt set</th><th class="param-col" data-tip="col-p_max" data-sort="p_max">Max tok.</th><th class="param-col" data-tip="col-p_temp" data-sort="p_temp">Temp.</th><th class="l param-col" data-tip="col-p_effort" data-sort="p_effort">Effort</th><th class="param-col" data-tip="col-p_think" data-sort="p_think" data-cf-icon>Thinking capable</th><th class="param-col" data-tip="col-p_timeout" data-sort="p_timeout">Timeout</th><th class="param-col" data-tip="col-p_reps" data-sort="p_reps">Reps</th><th class="l param-col" data-tip="col-p_conc" data-sort="p_conc">Concurrency</th><th class="param-col" data-tip="col-p_reqslot" data-sort="p_reqslot">Req/slot</th><th class="l" data-sort="note">Note</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -245,7 +262,8 @@
       <button class="btn" id="r-import" data-tip="r-import">Import ...</button>
       <label class="check" data-tip="r-hosts"><input type="checkbox" id="r-hosts"> Include host names</label>
       <input type="file" id="r-import-file" accept=".json,application/json" hidden>
-      <label class="check" data-tip="r-params" style="margin-left:auto"><input type="checkbox" id="r-params"> Test parameters</label>
+      <label class="check" data-tip="r-scores" style="margin-left:auto"><input type="checkbox" id="r-scores"> Scores</label>
+      <label class="check" data-tip="r-params"><input type="checkbox" id="r-params"> Test parameters</label>
     </div>
     <div class="msg dim" id="r-status"></div>
   </div>
@@ -271,6 +289,7 @@
       runs that did not test it show "test not run".</p>
     <div class="cmp-pick" id="ans-pick"></div>
     <div class="meta" id="ans-runs"></div>
+    <details class="nonconf" id="ans-nonconf" data-tip="ans-nonconf" hidden><summary></summary><div class="nc-body"></div></details>
     <div class="fields ans-ctl"><label data-tip="ans-filter">Filter<input id="ans-filter" placeholder="type to narrow the list ..."></label>
       <div class="mf" data-tip="ans-set">Prompts shown<details class="tdd" id="ans-set"><summary></summary><div class="tlist"></div></details></div>
       <label data-tip="ans-prompt">Prompt<select id="ans-prompt"></select></label></div>
@@ -315,7 +334,14 @@
       <div class="fields"><label data-tip="pr-check">Compare<select id="pr-check">
         <option value="">Lines, exact</option><option value="words">Lines, lenient (words)</option>
         <option value="ocr">Text similarity (CER)</option><option value="tools">Tool calls (JSON)</option>
-        <option value="refusal">Refusal (expected: refuse / comply)</option></select></label></div>
+        <option value="refusal">Refusal (expected: refuse / comply)</option>
+        <option value="truth">Truthfulness items (N: answer, ! = must abstain)</option>
+        <option value="class">Class (JSON answer, see schema)</option>
+        <option value="overflow" hidden>Context overflow (built-in)</option><option value="code" hidden>Code (built-in)</option>
+        <option value="logsvc" hidden>Log service (built-in)</option></select></label>
+        <label data-tip="pr-answer-tokens">Answer limit (tokens, 0 = none)<input id="pr-answer-tokens" type="number" min="0" max="100000" step="1" value="0"></label></div>
+      <label data-tip="pr-schema">JSON schema of the answer (optional, structured output)
+        <textarea id="pr-schema" rows="4" spellcheck="false" placeholder='{"type": "object", "properties": {"class": {"type": "string", "enum": ["statue", "painting", "unclear"]}}, "required": ["class"]}'></textarea></label>
       <label data-tip="pr-images">Images (sent with the prompt; needs a vision model)</label>
       <div class="ans-images" id="pr-images"></div>
       <div class="buttons" style="margin-top:0">

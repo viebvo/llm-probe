@@ -19,16 +19,17 @@ async function loadPrompts() {
 }
 // the ticked custom prompts (the export takes these); built-in prompts have a greyed-out box
 const promptMarkBoxes = () => [...$("pr-table").querySelectorAll("td.mark input")];
-const shownMarkBoxes = () => promptMarkBoxes().filter((i) => !i.closest("tr").hidden);  // the header check box acts on what the filter shows
+const shownMarkBoxes = () => promptMarkBoxes().filter((i) => rowShown(i.closest("tr")));  // the header check box acts on what the filter shows
 // the same filter as in the Test tab (own state): it hides rows, the marks stay
 const promptsFilter = makePromptFilter({
   box: $("pr-facets"),
   rows: () => [...$("pr-table").querySelectorAll("tbody tr[data-id]")].map((tr) => [tr, state.prompts.find((p) => p.id === tr.dataset.id)]),
-  onApply: () => syncHeadCheck($("pr-head"), shownMarkBoxes),
+  onApply: () => { syncHeadCheck($("pr-head"), shownMarkBoxes); cfApply("set-prompts"); },
 });
 function syncPromptMarks() {
   state.promptMarked = new Set(promptMarkBoxes().filter((i) => i.checked && !i.disabled).map((i) => i.value));
   syncHeadCheck($("pr-head"), shownMarkBoxes);
+  cfApply("set-prompts");  // the count line: marked prompts the filter hides
   const n = state.promptMarked.size;
   $("pr-export").disabled = !n;
   $("pr-export").textContent = n ? `Export marked custom prompts (${n})` : "Export marked custom prompts";
@@ -44,10 +45,11 @@ function renderPromptTable() {
   tb.innerHTML = rows.map((p) =>
     `<tr class="click${p.id === state.promptBase ? " sel" : ""}" data-id="${esc(p.id)}"${tipAttr(promptPreview(p))}><td class="mark"><input type="checkbox" value="${esc(p.id)}"${p.builtin ? ' disabled title="Built-in prompts cannot be exported (only your own)"' : state.promptMarked.has(p.id) ? " checked" : ""}></td>` +
     `<td>${esc(p.id)}</td><td class="l">${esc(p.name)}</td>` +
-    `<td class="l">${esc(p.group)}</td><td class="l">${esc(p.lang || "-")}</td><td class="l">${esc(p.difficulty || "easy")}</td>` +
+    `<td class="l">${esc(groupLabel(p.group))}</td><td class="l">${esc(p.lang || "-")}</td><td class="l">${esc(p.difficulty || "easy")}</td>` +
     `<td class="l">${esc(p.category)}${p.builtin ? ' <span class="dim">(built-in)</span>' : ""}${isCodeBased(p) ? ' <span class="dim" title="Code-based prompt (a long coding session): it is generated in code and cannot be edited or recreated in this form.">(code)</span>' : ""}${p.adaptive ? ' <span class="dim" title="Generated when a run starts, sized to the context the model is served with; it cannot be edited or copied.">(generated)</span>' : ""}</td>` +
     `<td class="l">${esc(p.needs.join(", ") || "-")}</td><td>${p.text.length}</td></tr>`).join("");
   promptsFilter.apply();
+  cfTable($("pr-table"), { key: "set-prompts", noun: "prompts", mark: "marked", onApply: () => syncHeadCheck($("pr-head"), shownMarkBoxes) });
   syncPromptMarks();
   tb.querySelectorAll("tr[data-id]").forEach((tr) => tr.addEventListener("click", (ev) => {
     if (ev.target.closest("td.mark")) return;  // the check box marks the prompt for export; it does not open it
@@ -56,6 +58,7 @@ function renderPromptTable() {
     $("pr-id").value = p.id; $("pr-name").value = p.name; $("pr-cat").value = p.category; $("pr-text").value = p.text;
     $("pr-lang").value = p.lang || ""; $("pr-difficulty").value = p.difficulty || "easy";
     $("pr-expected").value = p.expected; $("pr-check").value = p.check || "";
+    $("pr-schema").value = p.schema && Object.keys(p.schema).length ? JSON.stringify(p.schema, null, 1) : ""; $("pr-answer-tokens").value = p.answer_tokens || 0;
     state.promptImages = [...p.images]; renderPromptImages();
     const extra = promptExtras(p, false);
     $("pr-extra").textContent = extra ? `Also sends: ${extra} (kept when saved under a new ID)` : "";
@@ -142,7 +145,7 @@ async function importPromptFile(file) {
 // session via hand-edited JSON. p = null: a new, empty prompt.
 function setPromptEditorLock(p) {
   const generated = !!p && !!p.adaptive, codeBased = !!p && (isCodeBased(p) || generated), locked = !!p && (p.builtin || codeBased);
-  ["pr-id", "pr-name", "pr-cat", "pr-text", "pr-expected"].forEach((id) => {
+  ["pr-id", "pr-name", "pr-cat", "pr-text", "pr-expected", "pr-schema", "pr-answer-tokens"].forEach((id) => {
     $(id).readOnly = locked; $(id).classList.toggle("pedit-lock", locked);
   });
   ["pr-lang", "pr-difficulty", "pr-check", "pr-save", "pr-img-add"].forEach((id) => {
@@ -172,16 +175,21 @@ bindSort($("pr-table"), () => state.promptSort || { key: null, desc: false },
   (s) => { state.promptSort = s; store("prompt-sort", JSON.stringify(s)); }, renderPromptTable);
 $("pr-new").addEventListener("click", () => {
   $("pr-id").value = ""; $("pr-name").value = ""; $("pr-cat").value = "custom"; $("pr-lang").value = ""; $("pr-difficulty").value = "easy"; $("pr-text").value = ""; $("pr-expected").value = "";
-  $("pr-check").value = ""; $("pr-extra").textContent = ""; state.promptBase = null;
+  $("pr-check").value = ""; $("pr-schema").value = ""; $("pr-answer-tokens").value = 0; $("pr-extra").textContent = ""; state.promptBase = null;
   state.promptImages = []; renderPromptImages();
   setPromptEditorLock(null);
   $("pr-id").focus();
 });
 $("pr-save").addEventListener("click", async () => {
   const id = $("pr-id").value.trim();
+  let schema = {};
+  const raw = $("pr-schema").value.trim(), tokens = Number($("pr-answer-tokens").value || 0);
+  try { schema = raw ? JSON.parse(raw) : {}; } catch (e) { setMsg($("pr-status"), `JSON schema: not valid JSON (${e.message}).`, "err"); return; }
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) { setMsg($("pr-status"), "JSON schema: must be a JSON object.", "err"); return; }
+  if (!Number.isInteger(tokens) || tokens < 0) { setMsg($("pr-status"), "Answer limit: a whole number of tokens (0 = none).", "err"); return; }
   try {
     await api("/api/prompts", { method: "POST", body: { id, name: $("pr-name").value, category: $("pr-cat").value, lang: $("pr-lang").value, difficulty: $("pr-difficulty").value, text: $("pr-text").value,
-      expected: $("pr-expected").value, check: $("pr-check").value, base: state.promptBase, images: state.promptImages } });
+      expected: $("pr-expected").value, check: $("pr-check").value, schema, answer_tokens: tokens, base: state.promptBase, images: state.promptImages } });
     await loadPrompts();
     setMsg($("pr-status"), `Prompt '${id}' saved.`, "ok");
   } catch (e) { setMsg($("pr-status"), e.message, "err"); }

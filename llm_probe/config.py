@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import urlsplit
 
 def _default_data_dir() -> Path:
     """data/ in the project folder when started from it (run.sh / run.bat); installed as a package (e.g. with
@@ -114,6 +115,7 @@ class BenchSettings:
     run_single: bool = True
     run_concurrency: bool = True
     thinking: str = ""  # one of THINKING_MODES
+    stop_loops: bool = True  # end a request once its answer or reasoning goes into a loop (degen.py; not in the load test)
     escape_word: str = ""  # the word that tells the model it may say "I cannot": "" = "unsolvable", "random" = a new code word per run
     # a batch run: several values per setting; each combination is its own run (see batch_plan). Empty = just the
     # scalar above. The scalars stay what every stored run, the CLI and the results columns know.
@@ -122,6 +124,12 @@ class BenchSettings:
     thinking_values: list[str] = field(default_factory=list)
     num_ctx_values: list[int] = field(default_factory=list)  # Ollama: context length(s) to load the model with; one value overrides the endpoint's, several make a batch
     request_timeout_values: list[float] = field(default_factory=list)
+    # Ollama: num_ctx "auto" - before each model the largest context that fits fully on the GPU is measured (fitctx.py)
+    num_ctx_auto: bool = False
+    # clean server (Ollama, fitctx.py): another model loaded when a run starts -> "unload" it (abort the run if it stays),
+    # "stop" (abort the run) or "note"; one that appears during the run -> "mark" the run disturbed or "stop" it
+    other_models: str = "unload"
+    disturbed: str = "mark"
 
 
 def split_values(text) -> list[str]:
@@ -151,7 +159,7 @@ def batch_plan(ep: Endpoint, s: BenchSettings) -> list[dict]:
     """The runs of ONE model that the multi-valued settings span, in the order they run: per num_ctx (the model
     reloads once per value), then thinking, max_tokens, temperature, timeout. Each entry: the scalar settings of that run,
     its endpoint (num_ctx applied) and a note naming the values that differ between the runs."""
-    num_ctx = s.num_ctx_values if ep.ollama_like and s.num_ctx_values else [None]
+    num_ctx = s.num_ctx_values if ep.ollama_like and s.num_ctx_values and not s.num_ctx_auto else [None]
     think = s.thinking_values or [s.thinking]
     tokens = s.max_tokens_values or [s.max_tokens]
     temps = s.temperature_values or [s.temperature]
@@ -167,6 +175,87 @@ def batch_plan(ep: Endpoint, s: BenchSettings) -> list[dict]:
                                         temperature_values=[], thinking_values=[], num_ctx_values=[], request_timeout_values=[]),
                     "endpoint": replace(ep, num_ctx=c) if c else ep, "note": note})
     return out
+
+
+# the whole-test settings a model may have of its own in the Test tab ("params" of a model row; anything else is ignored)
+MODEL_PARAM_KEYS = ("max_tokens", "temperature", "thinking", "num_ctx", "request_timeout")
+
+
+def clean_model_params(raw) -> dict[str, dict]:
+    """{model: {setting: value}} of the overrides that are really set; an empty value means "like whole test"."""
+    out = {}
+    for model, params in (raw if isinstance(raw, dict) else {}).items():
+        keep = {k: v for k, v in (params if isinstance(params, dict) else {}).items()
+                if k in MODEL_PARAM_KEYS and v not in ("", None, [])}
+        if keep:
+            out[str(model)] = keep
+    return out
+
+
+def apply_model_params(s: BenchSettings, params: dict, skip=()) -> BenchSettings:
+    """`s` with a model's own settings (clean_model_params) put in place of the whole-test ones, the same way the Test tab
+    starts a run: a comma separated value spans a batch, a single num_ctx overrides the endpoint's. `skip`: keys left as
+    they are (the command line: an option given there wins). ValueError with a readable message for a bad value."""
+    out = replace(s)
+    for key, value in params.items():
+        if key in skip:
+            continue
+        if key == "thinking":
+            modes = [m for m in dict.fromkeys(value if isinstance(value, list) else split_values(value)) if valid_thinking(m)]
+            if modes:
+                out.thinking, out.thinking_values = modes[0], modes if len(modes) > 1 else []
+            continue
+        if key == "num_ctx" and is_auto(value):
+            out.num_ctx_auto, out.num_ctx_values = True, []
+            continue
+        cast, minimum = {"max_tokens": (int, 1), "temperature": (float, 0), "num_ctx": (int, 128),
+                         "request_timeout": (float, 1)}[key]
+        vals = parse_values(value, cast, key, minimum)
+        if not vals:
+            continue
+        if key == "num_ctx":
+            out.num_ctx_values, out.num_ctx_auto = vals, False
+        else:
+            setattr(out, key, vals[0])
+            setattr(out, key + "_values", vals if len(vals) > 1 else [])
+    return out
+
+
+OTHER_MODELS = ("unload", "stop", "note")
+DISTURBED = ("mark", "stop")
+
+
+def is_auto(value) -> bool:
+    """num_ctx "auto" (alone; "auto" next to numbers is refused by parse_num_ctx)."""
+    return not isinstance(value, (int, float)) and [x.lower() for x in split_values(value)] == ["auto"]
+
+
+def parse_num_ctx(value, label: str = "num_ctx") -> tuple[list[int], bool]:
+    """(values, auto) of a num_ctx setting: numbers (comma separated: a batch) or "auto"; ValueError otherwise."""
+    if is_auto(value):
+        return [], True
+    if "auto" in [x.lower() for x in split_values(value)]:
+        raise ValueError(f"{label}: 'auto' cannot be combined with numbers")
+    return parse_values(value, int, label, 128), False
+
+
+def effective_thinking(values: list[str], info: dict | None) -> list[str]:
+    """The thinking settings a model runs with, narrowed to what it accepts once that is known (`info`: what its reasoning
+    query or an earlier run found, {"reasons", "efforts"}) - the same rule as the Test tab (test-models.js effectiveThinking)."""
+    if info and info.get("reasons") is False:
+        return [""]
+    if info and isinstance(info.get("efforts"), list):
+        ok = [v for v in values if v == "" or v in info["efforts"]]
+        return ok or [""]
+    return values
+
+
+def url_problem(e: Endpoint) -> str:
+    """Why the endpoint's URL cannot be used ("" = fine): only http and https servers are contacted (no file:, ftp: ...)."""
+    u = urlsplit(e.base_url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return "The URL must start with http:// or https:// and name a server."
+    return "Put the API key into its own field, not into the URL (user:password@ would end up in logs and exports)." if u.username or u.password else ""
 
 
 @dataclass

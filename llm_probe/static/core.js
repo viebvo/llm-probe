@@ -12,6 +12,7 @@ function esc(s) {
 function fmt(v, digits = 1, unit = "") { return v == null ? "-" : v.toFixed(digits) + unit; }
 // whole-run wall-clock time from the stored ISO timestamps (local time, "...T..:..:..", so a plain Date diff works)
 function runDuration(run) {
+  if (run && run.runtime_s !== undefined) return run.runtime_s;  // from the server: a resumed run counts its parts, not the pause
   if (!run || !run.started || !run.finished) return null;
   const s = Date.parse(run.started), f = Date.parse(run.finished);
   return isNaN(s) || isNaN(f) || f < s ? null : (f - s) / 1000;  // seconds
@@ -124,15 +125,16 @@ document.addEventListener("change", (ev) => {
 // ---- shared list behaviour (one way to operate every list and table, see the design rules in the README)
 // Header check box: every click goes on in the order all -> inverted -> none -> your own selection -> all ... A stage that
 // would change nothing is skipped; ticking a box by hand starts a new round (your selection is then the new "own selection").
-// boxes() = the row check boxes (disabled ones are left alone); onChange() runs after every change.
+// boxes() = the row check boxes (disabled ones and rows a column filter hides are left alone); onChange() runs after every change.
+const usableBoxes = (boxes) => boxes().filter((b) => !b.disabled && !b.closest(".cf-out"));
 function bindHeadCheck(head, boxes, onChange) {
   let snap = null, last = null, stage = 0;
   const keyOf = (b) => b.value;
-  const ticked = () => new Set(boxes().filter((b) => !b.disabled && b.checked).map(keyOf));
+  const ticked = () => new Set(usableBoxes(boxes).filter((b) => b.checked).map(keyOf));
   const same = (a, b) => a.size === b.size && [...a].every((k) => b.has(k));
   head.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    const rows = boxes().filter((b) => !b.disabled), now = ticked();
+    const rows = usableBoxes(boxes), now = ticked();
     if (!last || !same(now, last)) { snap = now; stage = 0; }
     const everything = new Set(rows.map(keyOf));
     const sets = [everything, new Set([...everything].filter((k) => !snap.has(k))), new Set(), snap];
@@ -146,15 +148,158 @@ function bindHeadCheck(head, boxes, onChange) {
 }
 // the header check box shows all / some / none of the (enabled) row boxes
 function syncHeadCheck(head, boxes) {
-  const rows = boxes().filter((b) => !b.disabled), n = rows.filter((b) => b.checked).length;
+  const rows = usableBoxes(boxes), n = rows.filter((b) => b.checked).length;
   head.checked = rows.length > 0 && n === rows.length;
   head.indeterminate = n > 0 && n < rows.length;
   head.disabled = !rows.length;
 }
+// ---- column filters: a row of small fields under the column titles of every list and sortable report table, live while
+// typing. Text = "contains", case ignored ("qwen" = "*qwen*"), * = anything ("qwen*8b"); > < >= <= = compare the number of a
+// cell (">50"; a cell without a single number, like "-" or "1 h 38 m", never matches a comparison). The values live in
+// state.colFilters (table key -> {column key -> text}), so a re-render comes out filtered. A hidden row gets the class
+// cf-out (the prompt facets use the hidden attribute - both apply); its check box keeps its tick (the count line says so).
+state.colFilters = {}; state.cfSpecs = {}; state.cfFocus = null;
+const CF_CMP = /^(>=|<=|>|<|=)\s*(-?\d+(?:[.,]\d+)?)$/;
+const CF_NUMBER = /^(-?\d+(?:\.\d+)?)\s*(%|s|ms|tok\/s|tok|B|GB|MB|W|°C)?$/;
+function cfNumber(text) { const m = CF_NUMBER.exec(String(text).trim()); return m ? parseFloat(m[1]) : null; }
+function cfMatcher(text) {
+  const t = String(text || "").trim();
+  if (!t) return null;
+  const c = CF_CMP.exec(t);
+  if (c) {
+    const v = parseFloat(c[2].replace(",", ".")), op = c[1];
+    return (cell) => { const x = cfNumber(cell); return x != null && (op === ">" ? x > v : op === "<" ? x < v : op === ">=" ? x >= v : op === "<=" ? x <= v : x === v); };
+  }
+  const re = new RegExp(t.toLowerCase().split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*"));
+  return (cell) => re.test(String(cell).toLowerCase());
+}
+const rowShown = (tr) => !!tr && !tr.hidden && !tr.classList.contains("cf-out");  // neither the prompt facets nor a column filter hide it
+const cfActive = (key) => Object.values(state.colFilters[key] || {}).some((v) => v.trim());
+// which rows stay: rows = [{ texts, head }] (head = a group heading across the table: it stays while a row of its group
+// does); carry: a blank first cell is the group above (a further repetition of the same prompt, see shadeRows)
+function cfShown(rows, keys, filters, carry) {
+  const ms = keys.map((k, i) => [i, cfMatcher((filters || {})[k])]).filter(([, m]) => m);
+  if (!ms.length) return rows.map(() => true);
+  let above = "";
+  const ok = rows.map((r) => {
+    if (r.head) { above = ""; return null; }
+    const t = r.texts.slice();
+    if (carry) { if (String(t[0] || "").trim()) above = t[0]; else t[0] = above; }
+    return ms.every(([i, m]) => m(t[i] == null ? "" : t[i]));
+  });
+  for (let i = ok.length - 1, any = false; i >= 0; i--) { if (ok[i] === null) { ok[i] = any; any = false; } else any = any || ok[i]; }
+  return ok;
+}
+const CF_TIP = "Filter this column while you type: a word shows the rows that contain it (upper/lower case ignored), * stands for anything " +
+  "(qwen*8b), and in number columns >50, <2, >=, <=, = compare the number. Esc or the x empties the field; several fields narrow together.";
+const CF_ICON_TIP = "This column shows symbols, not text - nothing to filter here.";
+// one filter field; col = { k (column key), icon (a symbol column: greyed), none (no field) }
+function cfFieldHtml(key, col, value) {
+  if (!col || col.none) return "";
+  if (col.icon) return `<span class="cf"><input size="1" disabled title="${esc(CF_ICON_TIP)}"></span>`;
+  const v = value || "";
+  return `<span class="cf"><input size="1" data-cf="${esc(key)}" data-cfk="${esc(col.k)}" value="${esc(v)}" placeholder="filter" class="${v.trim() ? "on" : ""}" ` +
+    `autocomplete="off" spellcheck="false" title="${esc(CF_TIP)}"><button type="button" class="cf-x" tabindex="-1" title="Empty this filter">×</button></span>`;
+}
+// the line above a filtered table: "3 of 7 runs shown · 2 marked runs are hidden by the filter · clear filters"
+function cfCountHtml(key, shown, total, hiddenTicked, spec) {
+  if (!cfActive(key)) return "";
+  const noun = (spec && spec.noun) || "rows", mark = (spec && spec.mark) || "ticked";
+  return `<b>${shown}</b> of ${total} ${noun} shown (filtered)` +
+    (hiddenTicked ? ` · <span class="yellow">${hiddenTicked} ${mark} ${hiddenTicked === 1 ? noun.replace(/s$/, "") + " is" : noun + " are"} hidden by the filter</span>` : "") +
+    ` · <a href="#" class="cf-clear" data-cf="${esc(key)}">clear filters</a>`;
+}
+// a <table> with a filter row: spec = { key, cols (one per header cell, see cfFieldHtml; default: a text field per titled column,
+// none for the check-box column), noun, mark, count (false: the owner shows the count, see onApply), onApply(shown, hiddenTicked) }.
+// Builds the filter row once per thead (again after the thead is rebuilt), then filters the rows.
+function cfTable(t, spec) {
+  if (!t || !t.tHead) return;
+  t.dataset.cfTable = spec.key; state.cfSpecs[spec.key] = spec;
+  const head = t.tHead.rows[0], ths = [...head.cells];
+  const cols = spec.cols || ths.map((th) => (th.classList.contains("mark") || !th.textContent.trim() ? { none: true }
+    : th.hasAttribute("data-cf-icon") ? { icon: true } : { k: th.dataset.sort || th.textContent.trim() }));
+  spec.keys = cols.map((c) => (c && c.k) || "");
+  let row = t.tHead.querySelector("tr.cf-row");
+  if (!row) {
+    row = document.createElement("tr"); row.className = "cf-row no-print";
+    row.innerHTML = ths.map((th, i) => `<th class="${[...th.classList].filter((c) => c !== "sort").join(" ")}">${cfFieldHtml(spec.key, cols[i], (state.colFilters[spec.key] || {})[spec.keys[i]])}</th>`).join("");
+    t.tHead.append(row);
+  }
+  if (spec.count !== false && !t.previousElementSibling?.classList.contains("cf-count")) t.insertAdjacentHTML("beforebegin", '<div class="cf-count"></div>');
+  cfApply(spec.key);
+}
+// filter the rows of a table (or of the model list: spec.rows / spec.texts) after its rows were rendered or a field changed
+function cfApply(key) {
+  const t = document.querySelector(`[data-cf-table="${CSS.escape(key)}"]`);
+  if (!t) return;
+  let spec = state.cfSpecs[key];
+  if (t.dataset.cfKeys) spec = state.cfSpecs[key] = { key, keys: JSON.parse(t.dataset.cfKeys), carry: true };  // made by table()
+  if (!spec) return;
+  const rows = spec.rows ? spec.rows() : [...(t.tBodies[0] || { rows: [] }).rows];
+  const texts = spec.texts || ((tr) => [...tr.cells].map((td) => td.textContent));
+  const isHead = (r) => !spec.rows && r.cells.length === 1 && r.cells[0].colSpan > 1;
+  const ok = cfShown(rows.map((r) => ({ head: isHead(r), texts: texts(r) })), spec.keys, state.colFilters[key], spec.carry);
+  rows.forEach((r, i) => r.classList.toggle("cf-out", !ok[i]));
+  const real = rows.filter((r) => !isHead(r));
+  const tick = (r) => { const b = r.querySelector("input[type=checkbox]"); return !!(b && b.checked && !b.disabled); };
+  const shown = real.filter((r) => !r.classList.contains("cf-out") && !r.hidden).length;
+  const hiddenTicked = real.filter((r) => r.classList.contains("cf-out") && tick(r)).length;
+  t.querySelectorAll(`input[data-cf]`).forEach((i) => i.classList.toggle("on", !!i.value.trim()));
+  const head = t.tHead ? t.tHead.rows[0] : null;
+  if (head && head.offsetHeight) t.style.setProperty("--cf-top", head.offsetHeight + "px");  // the filter row sticks below the titles
+  const cnt = t.previousElementSibling && t.previousElementSibling.classList.contains("cf-count") ? t.previousElementSibling : null;
+  if (cnt) cnt.innerHTML = cfCountHtml(key, shown, real.filter((r) => !r.hidden).length, hiddenTicked, spec);
+  if (spec.onApply) spec.onApply(shown, hiddenTicked);
+}
+function cfSet(key, col, value) {
+  const f = state.colFilters[key] = state.colFilters[key] || {};
+  if (value.trim()) f[col] = value; else delete f[col];
+  cfApply(key);
+}
+document.addEventListener("input", (ev) => {
+  const i = ev.target.closest && ev.target.closest("input[data-cf]");
+  if (!i) return;
+  state.cfFocus = { key: i.dataset.cf, col: i.dataset.cfk };
+  cfSet(i.dataset.cf, i.dataset.cfk, i.value);
+});
+document.addEventListener("keydown", (ev) => {
+  const i = ev.target.closest && ev.target.closest("input[data-cf]");
+  if (i && ev.key === "Escape" && i.value) { i.value = ""; cfSet(i.dataset.cf, i.dataset.cfk, ""); ev.stopPropagation(); }
+}, true);
+document.addEventListener("click", (ev) => {
+  const x = ev.target.closest(".cf-x, .cf-clear");
+  if (!x) return;
+  ev.preventDefault(); ev.stopPropagation();
+  if (x.classList.contains("cf-clear")) {
+    const key = x.dataset.cf;
+    state.colFilters[key] = {};
+    document.querySelectorAll(`input[data-cf="${CSS.escape(key)}"]`).forEach((i) => { i.value = ""; });
+    cfApply(key);
+    return;
+  }
+  const i = x.parentElement.querySelector("input[data-cf]");
+  i.value = ""; cfSet(i.dataset.cf, i.dataset.cfk, ""); i.focus();
+});
+// a field stays in use when its table is drawn anew while you type (live runs, Compare): focus and caret come back
+document.addEventListener("focusin", (ev) => {
+  const i = ev.target.closest && ev.target.closest("input[data-cf]");
+  state.cfFocus = i ? { key: i.dataset.cf, col: i.dataset.cfk } : null;
+});
+document.addEventListener("focusout", (ev) => {  // left by the user (the field is still there): no focus to bring back
+  const i = ev.target.closest && ev.target.closest("input[data-cf]");
+  if (i) setTimeout(() => { if (i.isConnected && document.activeElement !== i && state.cfFocus && state.cfFocus.key === i.dataset.cf && state.cfFocus.col === i.dataset.cfk) state.cfFocus = null; });
+});
+new MutationObserver(() => {
+  const f = state.cfFocus;
+  if (!f || (document.activeElement && document.activeElement !== document.body)) return;
+  const i = document.querySelector(`input[data-cf="${CSS.escape(f.key)}"][data-cfk="${CSS.escape(f.col)}"]`);
+  if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+}).observe(document.documentElement, { childList: true, subtree: true });
 // Sortable column header: ascending -> descending -> not sorted (the table's own order). cur = { key, desc } or null.
-function nextSort(cur, key) {
-  if (!cur || cur.key !== key) return { key, desc: false };
-  return cur.desc ? { key: null, desc: false } : { key, desc: true };
+// descFirst: the first click sorts descending (e.g. a score: best first), the second ascending, the third clears
+function nextSort(cur, key, descFirst = false) {
+  if (!cur || cur.key !== key) return { key, desc: descFirst };
+  return cur.desc === descFirst ? { key, desc: !descFirst } : { key: null, desc: false };
 }
 const SORT_TIP = "Click to sort ascending, again for descending, again for the original order.";
 
@@ -211,25 +356,42 @@ function shadeRows(rows) {
     return { ...(r.cells ? r : { cells: r }), cls: `${r.cls || ""} sh${shade}`.trim() };
   });
 }
-// sort = { id, keys (a sort key per header, null = not sortable), cur ({ key, desc } or undefined) }: clickable headers
+// sort = { id, keys (a sort key per header, null = not sortable), cur ({ key, desc } or undefined), scope (where the table
+// is: "run" / "cmp" - its filters are kept per scope and id) }: clickable headers and a row of column filters (cfTable)
 function table(caption, headers, rows, sort) {
   const th = (h, i) => {
     const key = sort && sort.keys[i], on = key && sort.cur && sort.cur.key === key;
     return `<th${key ? ` class="sort" data-tbl="${sort.id}" data-sort="${key}"` : ""}${on ? ` data-dir="${sort.cur.desc ? "desc" : "asc"}"` : ""}` +
       `${tipAttr([colTip(h), key ? SORT_TIP : ""].filter(Boolean).join("\n\n"))}>${esc(h)}</th>`;
   };
-  return `<div class="table-wrap"><table>${caption ? `<caption>${esc(caption)}</caption>` : ""}<thead><tr>` +
-    headers.map(th).join("") + "</tr></thead><tbody>" +
-    shadeRows(rows).map((r) => `<tr${r.cls ? ` class="${r.cls}"` : ""}>` +
-      (r.cells || r).map((c) => `<td${r.span ? ` colspan="${r.span}"` : ""}>${c}</td>`).join("") + "</tr>").join("") +
+  const shaded = shadeRows(rows);
+  let filterRow = "", count = "", keep = shaded.map(() => true), fattr = "";
+  if (sort) {
+    const fkey = `${sort.scope || ""}:${sort.id}`, keys = headers.map((h, i) => sort.keys[i] || h), f = state.colFilters[fkey] || {};
+    filterRow = `<tr class="cf-row no-print">${keys.map((k) => `<th>${cfFieldHtml(fkey, { k }, f[k])}</th>`).join("")}</tr>`;
+    fattr = ` data-cf-table="${esc(fkey)}" data-cf-keys="${esc(JSON.stringify(keys))}"`;
+    if (cfActive(fkey)) {
+      const head = (r) => !!r.span;
+      keep = cfShown(shaded.map((r) => ({ head: head(r), texts: head(r) ? [] : (r.cells || r).map((c) => plainText(String(c ?? ""))) })), keys, f, true);
+      const real = shaded.filter((r) => !head(r)).length, shown = shaded.filter((r, i) => !head(r) && keep[i]).length;
+      count = cfCountHtml(fkey, shown, real, 0, { noun: "rows" });
+    }
+    count = `<div class="cf-count">${count}</div>`;
+  }
+  return `<div class="table-wrap">${count}<table${fattr}>${caption ? `<caption>${esc(caption)}</caption>` : ""}<thead><tr>` +
+    headers.map(th).join("") + "</tr>" + filterRow + "</thead><tbody>" +
+    shaded.map((r, i) => { const cls = [r.cls, keep[i] ? "" : "cf-out"].filter(Boolean).join(" ");
+      return `<tr${cls ? ` class="${cls}"` : ""}>` +
+      (r.cells || r).map((c) => `<td${r.span ? ` colspan="${r.span}"` : ""}>${c}</td>`).join("") + "</tr>"; }).join("") +
     "</tbody></table></div>";
 }
-// responses of a prompt that stopped at a limit, e.g. "2 tok" (max_tokens) / "1 time" (time limit)
+// responses of a prompt that stopped at a limit, e.g. "2 tok" (max_tokens) / "1 time" (time limit) / "1 loop" (stopped in a loop)
 function cutLabel(s) {
-  const parts = [s.cut_tokens ? `${s.cut_tokens} tok` : "", s.cut_time ? `${s.cut_time} time` : ""].filter(Boolean);
+  const parts = [s.cut_tokens ? `${s.cut_tokens} tok` : "", s.cut_time ? `${s.cut_time} time` : "",
+                 s.cut_loop ? `${s.cut_loop} loop` : ""].filter(Boolean);
   return parts.length ? `<span class="yellow">${parts.join(", ")}</span>` : "";
 }
-const CUT_TEXT = { tokens: "cut off at max_tokens", time: "cut off at the time limit",
+const CUT_TEXT = { tokens: "cut off at max_tokens", time: "cut off at the time limit", loop: "stopped: went into a loop",
                    context: "prompt cut by the server - the context per request is too small; not counted" };
 // truncation marker: a purple "!" (distinct from error red), the response is still graded on what came back
 function cutMark(cut) {
@@ -282,6 +444,7 @@ async function showAnswerFor(runId, pid) {
 
 function checkVerdict(c) {
   if (!c.answered) {
+    if (c.cut === "loop") return `<span class="red">0/${c.total} no answer</span> (the reasoning went into a loop and was stopped)`;
     return `<span class="red">0/${c.total} no answer</span> ` + (c.cut ? `(${CUT_TEXT[c.cut]} in the reasoning - ` +
       `raise ${c.cut === "time" ? "the timeout" : "max_tokens"})` : "(only reasoning - cut off? raise max_tokens)");
   }
@@ -323,7 +486,10 @@ const lookupPrompt = (id) => state.prompts.find((p) => p.id === id);
 function promptName(id) { return (lookupPrompt(id) || {}).name || id; }
 // group of a prompt (Prompt.group); a prompt deleted since counts as performance - it cannot be checked any more
 function promptGroup(id) { return (lookupPrompt(id) || {}).group || "performance"; }
-const groupTitle = (g) => g[0].toUpperCase() + g.slice(1);
+// display names of the prompt groups (the key of a group is short, the name says it in full)
+const GROUP_LABEL = { truth_faith: "truthfulness & faithfulness" };
+const groupLabel = (g) => GROUP_LABEL[g] || g;
+const groupTitle = (g) => { const l = groupLabel(g); return l[0].toUpperCase() + l.slice(1); };
 // table rows of the prompts `pids`, under a heading row per group; rowsOf(pids) makes the rows of some prompts
 function groupedRows(pids, ncols, rowsOf) {
   return Object.keys(GROUP_INFO).flatMap((g) => {
@@ -336,5 +502,5 @@ function groupedRows(pids, ncols, rowsOf) {
 function groupCounts(d) {
   const pids = [...new Set([...d.single.map((p) => p.prompt_id), ...Object.keys(d.sessions || {})])];
   return Object.keys(GROUP_INFO).map((g) => [g, pids.filter((p) => promptGroup(p) === g).length])
-    .filter(([, n]) => n).map(([g, n]) => `${n} ${g}`).join(" · ");
+    .filter(([, n]) => n).map(([g, n]) => `${n} ${groupLabel(g)}`).join(" · ");
 }

@@ -20,9 +20,9 @@ async function refreshTestInfo() {
   try {
     const r = await api("/api/models/hints?endpoint=" + encodeURIComponent(name) + rows.map((x) => "&model=" + encodeURIComponent(x.dataset.model)).join(""));
     if (state.modelsFor !== name) return;
-    state.modelInfo = r.reasoning || {}; state.modelCaps = r.capabilities || {};
-    rows.forEach((row) => { refreshRow(row); renderModelCaps(row); });
-    if (state.modelSort && ["chat", "vision", "tools"].includes(state.modelSort.key)) sortModels();
+    state.modelInfo = r.reasoning || {}; state.modelCaps = r.capabilities || {}; state.modelGpu = r.placement || {};
+    rows.forEach((row) => { refreshRow(row); renderModelCaps(row); renderModelGpu(row); });
+    if (state.modelSort && ["chat", "vision", "tools", "gpu"].includes(state.modelSort.key)) sortModels();
     updateStartLabel();
   } catch (e) { /* the next change tries again */ }
 }
@@ -88,7 +88,9 @@ function refreshNumCtx() {
   lab.hidden = !(ollama || known);
   $("t-models").classList.toggle("no-numctx", !(ollama || known));
   inp.disabled = !ollama;
-  lab.querySelector(".dim").innerHTML = ollama ? "(Ollama num_ctx;<br>several = batch)" : "(read from the server)";  // (fixed texts, no data)
+  lab.querySelector(".dim").innerHTML = ollama ? "(Ollama num_ctx;<br>several = batch, auto = fit the GPU)" : "(read from the server)";  // (fixed texts, no data)
+  $("t-clean").hidden = !ollama;  // the clean-server check reads Ollama's list of loaded models
+  refreshNumCtxAuto(ollama);
   if (ollama) {
     if (inp.dataset.mode === "server") inp.value = state.numctxUser ?? "";  // back from a value read from the server; never while typing
     inp.dataset.mode = "ollama"; inp.placeholder = "empty = the endpoint's setting"; inp.title = "";
@@ -99,6 +101,19 @@ function refreshNumCtx() {
     inp.placeholder = "per model"; inp.title = NUMCTX_TIP;
   }
   modelRows().forEach(refreshRowNumCtx);
+}
+// num_ctx "auto" (in the whole-test field or a model's own one): a line under the fields says what it does - it loads every
+// model several times before its run; red when "auto" stands next to numbers (the server refuses that, config.parse_num_ctx)
+const NUMCTX_AUTO = "Context size auto: before each model the largest context that fits fully on the GPU is measured (the model is loaded "
+  + "with growing sizes, about 1-3 min per model) and used for its run. Results shows the number it found.";
+function refreshNumCtxAuto(ollama) {
+  const vals = (v) => (v || "").replace(/;/g, ",").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  const lists = ollama ? [$("t-numctx").value, ...modelRows().filter((r) => r.querySelector(".mchk").checked)
+    .map((r) => (r.querySelector("input[data-p=num_ctx]") || {}).value)].map(vals).filter((l) => l.includes("auto")) : [];
+  const mixed = lists.some((l) => l.length > 1), el = $("t-numctx-auto");
+  el.hidden = !lists.length;
+  el.classList.toggle("red", mixed);
+  el.textContent = mixed ? "Context size: \"auto\" stands alone - not next to numbers (the test would not start)." : lists.length ? NUMCTX_AUTO : "";
 }
 function refreshRowNumCtx(row) {
   const ollama = isOllama(), c = (state.modelDetails[row.dataset.model] || {}).context, inp = row.querySelector("input[data-p=num_ctx]"), lab = row.querySelector(".mp-numctx");
@@ -113,13 +128,17 @@ function updateStartLabel() {
   const ollama = isOllama();
   refreshNumCtx();
   $("t-start").textContent = runs > 1 ? (n > 1 && runs === n ? `Start batch (${n} models)` : `Start batch (${runs} runs)`) : "Start test";
-  $("tm-count").textContent = total ? `${n} of ${total} selected` + (runs > n ? ` · ${runs} runs` : "") : "";
+  const hidden = modelRows().filter((r) => r.classList.contains("cf-out") && r.querySelector(".mchk").checked).length;  // still in the test
+  $("tm-count").innerHTML = total ? `${n} of ${total} selected` + (runs > n ? ` · ${runs} runs` : "") +
+    (cfActive("test-models") ? (hidden ? ` · <span class="yellow">${hidden} selected ${hidden === 1 ? "model is" : "models are"} hidden by the filter (still tested)</span>` : "") +
+      ' · <a href="#" class="cf-clear" data-cf="test-models">clear filters</a>' : "") : "";
   $("tm-reset").disabled = !modelRows().some((r) => Object.keys(ownParams(r)).length);
   updateEstimate();
 }
 ["t-maxtok", "t-temp", "t-numctx", "t-timeout", "t-think"].forEach((id) => $(id).addEventListener(id === "t-think" ? "change" : "input", updateStartLabel));
 $("t-numctx").addEventListener("input", () => { if (isOllama()) state.numctxUser = $("t-numctx").value; });
 ["t-reps", "t-levels", "t-rpl", "t-timeout"].forEach((id) => $(id).addEventListener("input", updateEstimate));
+$("t-reps").addEventListener("input", () => updateRepNote());
 ["t-single", "t-load"].forEach((id) => $(id).addEventListener("change", updateEstimate));
 $("t-models").addEventListener("change", (ev) => {
   if (ev.target.matches("input.mchk") && $("tm-head")) syncHeadCheck($("tm-head"), () => [...$("t-models").querySelectorAll("input.mchk")]);
@@ -130,7 +149,8 @@ $("t-ep").addEventListener("change", loadModels);
 function fillSettings(b) {
   $("t-maxtok").value = (b.max_tokens_values && b.max_tokens_values.length ? b.max_tokens_values : [b.max_tokens]).join(", ");
   $("t-temp").value = (b.temperature_values && b.temperature_values.length ? b.temperature_values : [b.temperature]).join(", ");
-  state.numctxUser = (b.num_ctx_values || []).join(", ");
+  state.numctxUser = b.num_ctx_auto ? "auto" : (b.num_ctx_values || []).join(", ");
+  $("t-others").value = b.other_models || "unload"; $("t-disturbed").value = b.disturbed || "mark";
   $("t-numctx").value = state.numctxUser;
   $("t-reps").value = b.repetitions;
   $("t-levels").value = b.concurrency_levels.join(","); $("t-rpl").value = b.requests_per_level;
@@ -213,11 +233,11 @@ function promptPreview(p) {
 // Category, search) only narrow what is shown; the ticks stay where they are. "all" / "none" / the presets tick by rule.
 const FACET_TITLES = { lang: "Language", difficulty: "Difficulty", group: "Group", kind: "Type" };  // the facets of the rules (default, presets)
 const GROUP_INFO = { performance: "speed and throughput, answers not checked", quality: "answers checked automatically",
-                     reliability: "taken from the source, failures announced" };
+                     truth_faith: "true in the world, true to the source, failures announced" };
 const PFILTERS = [["group", "Group", (p) => p.group], ["lang", "Language", (p) => p.lang || ""],
                   ["difficulty", "Level", (p) => p.difficulty || "easy"], ["category", "Category", (p) => p.category]];
-const promptBoxes = () => [...$("t-prompts").querySelectorAll("input:not([data-caps]):not(#tp-head)")];
-const shownBoxes = () => promptBoxes().filter((i) => !i.closest("tr").hidden);
+const promptBoxes = () => [...$("t-prompts").querySelectorAll("input[type=checkbox]:not([data-caps]):not(#tp-head)")];
+const shownBoxes = () => promptBoxes().filter((i) => rowShown(i.closest("tr")));
 const capSelected = () => !!($("t-caps-sel") && $("t-caps-sel").checked);
 const promptById = (id) => state.prompts.find((p) => p.id === id);
 const selects = (p, sel) => sel.lang.includes(p.lang || "") && sel.difficulty.includes(p.difficulty || "easy")
@@ -295,12 +315,29 @@ const applyFilters = () => testFilter.apply();
 // one line under the filter: what the filter shows and what is ticked (the ticks count even when a row is hidden)
 function updatePromptCounts() {
   const all = state.prompts.length, ticked = promptBoxes().filter((i) => i.checked).length;
-  $("t-selcount").innerHTML = `<b>${shownBoxes().length} of ${all} shown</b>, ${ticked} of ${all} selected` + (capSelected() ? " + capabilities" : "");
+  const hidden = promptBoxes().filter((i) => i.checked && i.closest("tr").classList.contains("cf-out")).length;
+  $("t-selcount").innerHTML = `<b>${shownBoxes().length} of ${all} shown</b>, ${ticked} of ${all} selected` + (capSelected() ? " + capabilities" : "") +
+    (cfActive("test-prompts") ? (hidden ? ` · <span class="yellow">${hidden} selected ${hidden === 1 ? "prompt is" : "prompts are"} hidden by the column filter (still tested)</span>` : "") +
+      ' · <a href="#" class="cf-clear" data-cf="test-prompts">clear column filters</a>' : "");
 }
 function updateSelCount() {
   if ($("tp-head")) syncHeadCheck($("tp-head"), shownBoxes);
   if (typeof updateEstimate === "function") updateEstimate();
   updatePromptCounts();
+  updateRepNote();
+}
+// a ticked prompt that needs several repetitions for a meaningful result (Prompt.min_reps: a hard task that local models
+// rarely solve - one attempt is close to a coin toss), while fewer are set
+function updateRepNote() {
+  const reps = Math.max(1, +$("t-reps").value || 1);
+  const few = promptBoxes().filter((i) => i.checked).map((i) => promptById(i.value)).filter((p) => p && p.min_reps > reps);
+  const box = $("t-repnote");
+  box.hidden = !few.length;
+  if (few.length) {
+    const need = Math.max(...few.map((p) => p.min_reps));
+    box.innerHTML = `Note: ${few.map((p) => `<i>${esc(p.name)}</i>`).join(", ")} ${few.length > 1 ? "are" : "is"} hard - local models rarely ` +
+      `solve ${few.length > 1 ? "them" : "it"}, so one attempt is close to a coin toss. Use ${need} or more repetitions for a meaningful result (now: ${reps}).`;
+  }
 }
 // tick the prompts a rule (the default, a preset, all, none) selects; the filters are reset so that the ticks are visible.
 // Long sessions, refusal tests and the sweep only after their notice was confirmed.
@@ -323,7 +360,7 @@ function renderPromptChecklist() {
     return `<tr${tipAttr(promptPreview(p))}><td class="pc"><input type="checkbox" value="${esc(p.id)}"${on ? " checked" : ""}></td>` +
       `<td class="pn">${esc(p.name)}` + p.needs.map((n) => `<span class="needs">${esc(n)}</span>`).join("") +
       (p.session.task ? '<span class="needs" title="Executes the code the model writes, in a sandbox">runs code</span>' : "") + "</td>" +
-      `<td>${esc(p.group)}</td><td>${esc(p.lang || "-")}</td><td>${esc(p.difficulty || "easy")}</td><td>${esc(p.category)}</td></tr>`;
+      `<td>${esc(groupLabel(p.group))}</td><td>${esc(p.lang || "-")}</td><td>${esc(p.difficulty || "easy")}</td><td>${esc(p.category)}</td></tr>`;
   };
   const order = [...Object.keys(GROUP_INFO), ...new Set(state.prompts.map((p) => p.group))];
   let sorted = [...new Set(order)].flatMap((g) => state.prompts.filter((p) => p.group === g));
@@ -342,9 +379,11 @@ function renderPromptChecklist() {
     updateSelCount();
   });
   applyFilters();
+  cfTable(box.querySelector(".ptable"), { key: "test-prompts", noun: "prompts", count: false, onApply: () => updateSelCount(),
+    rows: () => [...box.querySelectorAll(".ptable tbody tr")].filter((tr) => !tr.classList.contains("caps")) });  // (the capability check always stays)
   updateSelCount();
 }
-// The warning dialogs (long sessions, refusal tests, context sweep) come once per browser session (tab) and kind, so
+// The warning dialogs (long sessions, codebase edits, refusal tests, context sweep) come once per browser session (tab) and kind, so
 // they do not nag; only a refusal test against a hosted ("public") endpoint asks again for each such endpoint.
 const okOnce = (k) => { try { return sessionStorage.getItem("ok:" + k) === "1"; } catch (e) { return !!state["ok_" + k]; } };
 const setOk = (k) => { state["ok_" + k] = true; try { sessionStorage.setItem("ok:" + k, "1"); } catch (e) { /* kept in state */ } };
@@ -380,8 +419,21 @@ async function confirmSweep() {
   if (ok) setOk("sweep");
   return ok;
 }
+// the codebase edits run model-edited code and need a large context: ask once per session
+async function confirmCodebase() {
+  if (okOnce("codebase")) return true;
+  let how = "an isolated Python process";
+  try { how = (await api("/api/sandbox")).description; } catch (e) { /* keep the generic text */ }
+  const ok = confirm("Codebase edits (16k context)\n\n" +
+    "Each request holds a whole project (about 10k tokens) and one small task; the model answers with edits. The edits " +
+    "are applied and the project's tests run - on the machine LLM Probe runs on, in a sandbox:\n" + how + ".\n\n" +
+    "The server needs a context of at least 16k tokens (Ollama: Context size 16384 or more). With a smaller context " +
+    "the answers are not counted (marked as cut by the context).\n\nSelect them?");
+  if (ok) setOk("codebase");
+  return ok;
+}
 // kinds of prompts that ask before they are ticked
-const CONFIRM_KIND = { deviation: confirmSessions, safety: confirmSafety, sweep: confirmSweep };
+const CONFIRM_KIND = { deviation: confirmSessions, codebase: confirmCodebase, safety: confirmSafety, sweep: confirmSweep };
 $("t-prompts").addEventListener("change", async (ev) => {
   const p = promptById(ev.target.value);
   if (ev.target.checked && p && CONFIRM_KIND[p.kind] && !(await CONFIRM_KIND[p.kind]())) ev.target.checked = false;
@@ -405,13 +457,16 @@ document.addEventListener("click", (ev) => {
 const allFacets = () => Object.fromEntries(Object.keys(FACET_TITLES).map((f) => [f, state.selection.facets[f].map(([v]) => v)]));
 $("t-all").addEventListener("click", (ev) => { ev.preventDefault(); tickByRule(allFacets()); setCaps(true); });
 $("t-none").addEventListener("click", (ev) => { ev.preventDefault(); tickByRule({ lang: [], difficulty: [], group: [], kind: [] }); setCaps(false); });
-// presets: a rule each (English; every difficulty and kind; speed = performance, quality = quality + reliability)
-for (const [id, group] of [["t-speed", ["performance"]], ["t-quality", ["quality", "reliability"]]]) {
-  $(id).addEventListener("click", (ev) => {
+// presets: the rules come from the server (prompts.PRESETS, the same as --preset on the command line); a preset may also
+// switch the load phase off (quick: hard problems)
+for (const [id, name] of [["t-speed", "speed"], ["t-quality", "quality"], ["t-alltests", "all"], ["t-quickhard", "quick-hard"]]) {
+  $(id).addEventListener("click", async (ev) => {
     ev.preventDefault();
-    const all = allFacets();
-    tickByRule({ ...all, lang: all.lang.filter((v) => v === "en" || v === ""), group });
+    const pr = state.selection.presets[name];
+    await tickByRule(pr.sel);
     setCaps(true);
+    if (pr.load === false && $("t-load").checked) { $("t-load").checked = false; $("t-load").dispatchEvent(new Event("change", { bubbles: true })); }
+    updateSelCount();
   });
 }
 $("t-default").addEventListener("click", (ev) => { ev.preventDefault(); tickByRule(state.selection.default); setCaps(state.selection.capabilities_default); });
@@ -428,16 +483,16 @@ function appendLog(html) {
 }
 
 // start a test or capability check; if another process (command line, a second server) runs a test, ask whether to start anyway
-async function startBench(body) {
+async function startBench(body, url = "/api/bench/start") {  // (url: /api/bench/resume continues an aborted run)
   try {
-    await api("/api/bench/start", { method: "POST", body });
+    await api(url, { method: "POST", body });
   } catch (e) {
     if (!(e.data && e.data.locked)) throw e;
     const ok = e.data.overlap === "no" ? "start now" : "start anyway";
     if (!confirm(`${e.message}\n\n${e.data.question}\n\nOK = ${ok}  ·  Cancel = do not start`)) {
       throw new Error(`${e.message} Not started.`);
     }
-    await api("/api/bench/start", { method: "POST", body: { ...body, force: true } });
+    await api(url, { method: "POST", body: { ...body, force: true } });
   }
   $("log").innerHTML = "";
   state.benchSeq = 0;
@@ -455,6 +510,7 @@ $("t-start").addEventListener("click", async () => {
       concurrency_levels: $("t-levels").value, requests_per_level: $("t-rpl").value,
       request_timeout: $("t-timeout").value, run_single: $("t-single").checked, run_concurrency: $("t-load").checked,
       thinking: thinkValues(), escape_word: $("t-escape").value,
+      other_models: $("t-others").value, disturbed: $("t-disturbed").value,
     },
     // what the user set per model (remembered) and what the ticked models are run with (their thinking narrowed to what they accept)
     model_params: Object.fromEntries(modelRows().map((r) => [r.dataset.model, ownParams(r)]).filter(([, p]) => Object.keys(p).length)),
@@ -536,9 +592,9 @@ function renderOut(o) {
 // what the line above the live output says: the request, or why there is nothing to see
 const PHASE_NOTE = { warmup: "warming up the model - nothing to show yet", capabilities: "capability check - nothing to show",
                      load: "load test - nothing to show" };
-state.phase = "";
+state.phase = ""; state.phaseModel = "";
 function setOutLabel() {
-  const note = state.outRunning && PHASE_NOTE[state.phase];
+  const note = state.outRunning && PHASE_NOTE[state.phase] && (state.phaseModel ? `${state.phaseModel} · ` : "") + PHASE_NOTE[state.phase];  // which model, like a request's title
   $("out-title").classList.toggle("grey", !!note);
   $("out-label").textContent = !$("t-liveout").checked ? "off" : note || state.out.title || "single requests and long sessions";
 }
@@ -634,10 +690,10 @@ async function pollBench() {
     if (!state.boot) state.boot = s.boot;
     s.log.forEach((x) => appendLog(x.html));
     if (!streamed && !state.outStream && s.running && $("t-liveout").checked) renderOut(s.out);
-    if (s.phase !== state.phase || state.outRunning !== s.running) {
+    if (s.phase !== state.phase || state.outRunning !== s.running || (s.model || "") !== state.phaseModel) {
       const wasQuiet = state.outRunning && PHASE_NOTE[state.phase], quiet = s.running && PHASE_NOTE[s.phase];
       if ((quiet && !wasQuiet) || (state.outRunning && !s.running)) fadeOutput();  // nothing streams now: the last output blends out
-      state.phase = s.phase; state.outRunning = s.running; setOutLabel();
+      state.phase = s.phase; state.phaseModel = s.model || ""; state.outRunning = s.running; setOutLabel();
     }
     syncOutStream();
     state.benchSeq = s.seq;

@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --border: #d8dce3;
   --accent: #2563eb; --accent-text: #ffffff; --green: #15803d; --red: #b91c1c; --yellow: #a16207;
   --zg: #15803d; --zy: #c58a0a; --zr: #b91c1c;  /* zones of a dial / segments of a gauge bar */
@@ -9,6 +10,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
+    color-scheme: dark;
     --bg: #14171c; --panel: #1c2027; --text: #e3e6eb; --muted: #9aa3b0; --border: #2e343e;
     --accent: #3b82f6; --accent-text: #ffffff; --green: #4ade80; --red: #f87171; --yellow: #facc15;
     --zg: #22a355; --zy: #d69e1c; --zr: #e0504f; --abort: #a855f7;
@@ -105,6 +107,15 @@ label > input, label > select, label > textarea { margin-top: 3px; }
 input, select, textarea { width: 100%; padding: 6px 8px; font: inherit; color: var(--text); background: var(--bg);
                           border: 1px solid var(--border); border-radius: 5px; }
 textarea { font-family: ui-monospace, monospace; font-size: 13px; resize: vertical; }
+/* browser autofill (a value picked from the browser's suggestion list) paints its own light
+   background over the theme; keep the theme colours instead */
+input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus,
+textarea:-webkit-autofill, select:-webkit-autofill {
+  -webkit-text-fill-color: var(--text); caret-color: var(--text);
+  -webkit-box-shadow: 0 0 0 1000px var(--bg) inset; box-shadow: 0 0 0 1000px var(--bg) inset;
+  transition: background-color 99999s ease-out 0s;
+}
+input:autofill { background: var(--bg); color: var(--text); }
 input[type=checkbox] { width: auto; margin: 0 6px 0 0; vertical-align: middle; }
 .check { display: inline-flex; align-items: center; margin-right: 16px; color: var(--text); font-size: 14px; }
 button.btn { padding: 6px 14px; font: inherit; border-radius: 5px; border: 1px solid var(--border);
@@ -131,6 +142,27 @@ thead th { position: sticky; top: 0; z-index: 2; background: var(--panel); box-s
 /* resizable columns (initResize): a handle at the right edge of every header cell */
 .rz { position: absolute; top: 0; right: 0; width: 7px; height: 100%; cursor: col-resize; touch-action: none; }
 .rz:hover, .rz.active { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+/* column filters (core.js cfTable): a quieter row of small fields under the column titles */
+thead tr.cf-row th { top: var(--cf-top, 27px); padding: 0 4px 4px; box-shadow: inset 0 -1px 0 var(--border); font-weight: normal; }
+.cf { position: relative; display: block; container-type: inline-size; }
+.cf input { display: block; width: 0; min-width: 100%; box-sizing: border-box; font-size: 10px; font-weight: normal; height: 18px; line-height: 14px;
+  padding: 1px 14px 1px 4px; margin: 0; border: 1px solid color-mix(in srgb, var(--border) 80%, transparent); border-radius: 4px;
+  background: transparent; color: var(--text); }
+.cf input::placeholder { color: var(--muted); opacity: .55; }
+.cf input:disabled { opacity: .35; cursor: not-allowed; }
+.cf input.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.cf .cf-x { position: absolute; right: 1px; top: 1px; height: 16px; width: 13px; padding: 0; border: 0; background: none; color: var(--muted);
+  font-size: 11px; line-height: 14px; cursor: pointer; display: none; }
+.cf input.on + .cf-x { display: block; }
+.cf .cf-x:hover { color: var(--text); }
+.cf-count { font-size: 12px; color: var(--muted); margin: 0 0 4px; }
+.cf-count:empty { display: none; }
+tr.cf-out, .mrow.cf-out { display: none; }
+@container (max-width: 44px) { .cf input::placeholder { color: transparent; } }  /* a cut "fil" in a narrow column helps nobody */
+.mhdr.cf-row > span:first-child { padding-left: 22px; }
+.mhdr.cf-row { padding: 0 0 4px; font-weight: normal; top: calc(var(--cf-top, 22px) - 6px); }  /* (the titles stick at -6px) */
+.ptable tr.cf-row th { top: calc(var(--cf-top, 20px) - 6px); padding: 0 8px 4px 0; }
+.ptable tr.cf-row th.pc { padding-left: 6px; }
 table.sized { table-layout: fixed; }
 table.sized th, table.sized td { overflow: hidden; text-overflow: ellipsis; }
 th:first-child, td:first-child { text-align: left; }
@@ -148,9 +180,10 @@ caption { text-align: left; font-weight: 600; padding: 4px 0 6px; }
 .mrow:last-child { border-bottom: 0; }
 /* the model list's columns: the widths come from variables (dragged in the header, remembered); Q and params have a fixed width,
    so the header and every row share the same grid */
-#t-models { --cn: minmax(180px, 1fr); --cs: 56px; --cq: 72px; --cc: 38px; --cv: 38px; --ct: 44px; --cr: 110px; overflow-x: auto; }
-.mhead, .mhdr { display: grid; grid-template-columns: var(--cn) var(--cs) var(--cq) var(--cc) var(--cv) var(--ct) var(--cr) 30px 60px; align-items: center; gap: 6px; }
-.mhead .mcap, .mhdr > .msort[data-cap] { text-align: center; justify-content: center; }
+#t-models { --cn: minmax(180px, 1fr); --cs: 56px; --cq: 72px; --cc: 38px; --cv: 38px; --ct: 44px; --cg: 40px; --cr: 110px; overflow-x: auto; }
+.mhead, .mhdr { display: grid; grid-template-columns: var(--cn) var(--cs) var(--cq) var(--cc) var(--cv) var(--ct) var(--cg) var(--cr) 30px 60px; align-items: center; gap: 6px; }
+.mhead .mcap, .mhead .mgpu, .mhdr > .msort[data-cap], .mhdr > .msort[data-sort=gpu] { text-align: center; justify-content: center; }
+.gpuq { color: var(--yellow, #b8860b); font-weight: 600; cursor: help; }
 .mhead .mbtn { width: 100%; text-align: center; padding: 0; }
 .mhdr > * { position: relative; min-width: 0; }
 .mhdr .rz { right: -5px; }
@@ -176,6 +209,8 @@ caption { text-align: left; font-weight: 600; padding: 4px 0 6px; }
 .mpanel .fields { margin-bottom: 6px; align-items: start; }
 .prompt-list .mpanel label { display: block; padding: 0; font-size: 12px; color: var(--muted); }
 .mpanel .mf, .fields .mf { font-size: 12px; color: var(--muted); }
+.ctx-auto { grid-column: 1 / -1; font-size: 12px; color: var(--yellow); }  /* num_ctx "auto": what it does, under the fields (a line of its own keeps the input boxes in line) */
+.ctx-auto.red { color: var(--red); }
 .fields label[hidden] { display: none; }  /* (.fields label sets display: the hidden attribute alone does not hide it) */
 .unitwrap { display: flex; align-items: center; gap: 6px; margin-top: 3px; }
 .unitwrap input { flex: 1; min-width: 0; }
@@ -190,6 +225,10 @@ caption { text-align: left; font-weight: 600; padding: 4px 0 6px; }
 #ans-set .tlist .presets { font-size: 12px; color: var(--muted); padding: 2px 0 4px; border-bottom: 1px solid var(--border); margin-bottom: 3px; }
 #ans-set .tlist .presets a { margin: 0 2px; }
 .ans-q { margin: 6px 0 4px; font-size: 13px; }
+.nonconf { margin: 8px 0; font-size: 13px; }
+.nonconf summary { cursor: pointer; color: var(--muted); }
+.nonconf .nc-body { max-height: 320px; overflow: auto; margin-top: 4px; }
+.nonconf td.ans { max-width: 46ch; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono, monospace); }
 .ans-q pre.answer { margin: 3px 0 0; min-height: 0; max-height: 170px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .tilebtn { grid-column: 1 / -1; text-align: right; margin-top: 6px; }
 .fields .mf .tdd > summary { min-height: 31.4px; display: flex; align-items: center; box-sizing: border-box; }  /* as tall as the input boxes next to it */
@@ -299,7 +338,7 @@ td.hl-dimc, th.hl-dimc { opacity: .35; }
 .kbar .d { min-width: 44px; text-align: right; }
 .kbar > span { white-space: nowrap; }
 .kpis.cmp { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
-/* quality / reliability gauge: a 0-100 % bar of the possible tests of the prompt set. Coloured segments = what was
+/* quality / truthfulness & faithfulness gauge: a 0-100 % bar of the possible tests of the prompt set. Coloured segments = what was
    measured, the light track = tests that ran and failed, the hatched grey part at the right = tests not run */
 .gauge { position: relative; display: flex; height: 14px; border-radius: 7px; background: var(--code); margin: 7px 0 3px; }
 .gauge > div { height: 100%; min-width: 0; }
@@ -318,13 +357,16 @@ td.hl-dimc, th.hl-dimc { opacity: .35; }
 .zbar { position: relative; height: 11px; border-radius: 6px; }
 .runmark { position: absolute; top: -2px; bottom: -2px; width: 5px; border-radius: 2px; background: var(--text); }
 .tgtframe { position: absolute; top: -4px; bottom: -4px; width: 9px; z-index: 2; border: 2px solid var(--text); border-radius: 4px; pointer-events: none; }
-/* Results: the quality / reliability figures as half-circle dials */
+/* Results: the quality / truthfulness & faithfulness figures as half-circle dials */
 .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; align-items: start; margin: 0 0 16px; }
 .layout > details.box { margin: 0; }
 @media (max-width: 1000px) { .layout { grid-template-columns: minmax(0, 1fr); } }
 .kpis.dials .kpi { text-align: center; }
 .kpis.dials .kpi h3 { text-align: left; margin-bottom: 2px; }
-.kpis.dials.rel { grid-template-columns: minmax(0, 1fr); }
+.ksub { font-size: 11px; color: var(--muted); text-align: left; margin: -4px 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpis.dials .ksub { margin: 0 0 2px; }
+.kpi.dialwide .khead { grid-column: 1 / -1; }
+.kpis.dials.tf { grid-template-columns: minmax(0, 1fr); }
 /* the refusal trio: a sub-grid that spans the full width and breaks the line before it; while four columns fit it
    dissolves into the grid (display: contents), where the seven tiles fall 4 + 3 */
 .qwrap { container-type: inline-size; }
@@ -354,6 +396,11 @@ td.hl-dimc, th.hl-dimc { opacity: .35; }
 .live-dot.problem { background: var(--yellow); }
 .cut-mark { color: #9333ea; font-weight: 700; cursor: help; }  /* truncation marker: purple, distinct from error red */
 #runs-table.hide-params .param-col { display: none; }
+#runs-table.hide-scores .score-col { display: none; }
+#runs-table .score-col.first { border-left: 2px solid var(--border); }
+#runs-table td.score-col { font-variant-numeric: tabular-nums; font-weight: 600; }
+#runs-table td.score-col.g-green { color: var(--green); } #runs-table td.score-col.g-yellow { color: var(--yellow); } #runs-table td.score-col.g-red { color: var(--red); }
+#runs-table td.score-col.partial { color: var(--muted); font-weight: 400; font-style: italic; }
 td small { font-size: 11px; }
 .cmp-pick { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 14px; }
 .pick { display: flex; gap: 6px; align-items: center; min-width: 260px; flex: 1 1 300px; max-width: 520px; }
@@ -526,3 +573,7 @@ body.report .no-print { display: none !important; }  /* the report page (on scre
   .rz { display: none; }
   a { color: inherit; text-decoration: none; }
 }
+/* note under the prompt count: a ticked hard prompt needs more repetitions than set (test.js updateRepNote) */
+.repnote { color: var(--yellow); font-size: 13px; margin: -4px 0 8px; }
+/* the name cell of the prompt table wraps, and its tags (vision, runs code ...) stay whole instead of running into the next column */
+.ptable td.pn { white-space: normal; overflow-wrap: anywhere; } .ptable td.pn .needs { white-space: nowrap; display: inline-block; }

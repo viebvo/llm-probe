@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import csv
 import hmac
 import html
+import io
 import json
 import os
 import re
@@ -26,16 +28,16 @@ from rich.text import Text
 from . import __version__, placement, storage
 from .bench import BatchRunner, clean_comment, result_line
 from .deviation import TASKS
-from . import overlap, sandbox
+from . import overlap, resume, sandbox
 from .capcheck import probe_reasoning
 from .client import RequestResult, api_error_hint, list_models, model_contexts, model_details
 from .config import (DEFAULT_PORTS, clean_currency, MAX_BATCH_RUNS, BenchSettings, Endpoint, batch_plan, edit_config, load_config,
-                     parse_values, split_values, valid_thinking)
+                     DISTURBED, OTHER_MODELS, clean_model_params, parse_num_ctx, parse_values, split_values, url_problem, valid_thinking)
 from .lock import TestLock, holder, holder_text
 from .monitor import test_ssh
 from .privacy import mask_export
-from .prompts import (CHECK_MODES, DEFAULT_SELECTION, DIFFICULTIES, IMAGES_ASSETS, LANGUAGES, PROMPTSET_VERSION, Prompt, all_prompts,
-                      edit_custom_prompts, load_custom_prompts, SAFETY_NOTICE, SAFETY_WHERE, image_exists, image_path, save_image, upload_path, selection_facets)
+from .prompts import (CHECK_MODES, DEFAULT_SELECTION, DIFFICULTIES, IMAGES_ASSETS, LANGUAGES, PROMPTSET_COMPATIBLE_FROM, PROMPTSET_OUTDATED, PROMPTSET_VERSION, upgrade_legacy, Prompt, all_prompts,
+                      edit_custom_prompts, load_custom_prompts, SAFETY_NOTICE, SAFETY_WHERE, image_exists, image_path, save_image, upload_path, selection_facets, PRESETS, preset_selection)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_PARTS = {f.name: f for f in STATIC_DIR.iterdir() if f.suffix in (".js", ".css")}  # the style sheet and scripts the page links
@@ -125,14 +127,6 @@ def endpoint_from_body(body: dict, old: Endpoint | None) -> Endpoint:
     )
 
 
-def url_problem(e: Endpoint) -> str:
-    """Why the endpoint's URL cannot be used ("" = fine): only http and https servers are contacted (no file:, ftp: ...)."""
-    u = urlsplit(e.base_url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        return "The URL must start with http:// or https:// and name a server."
-    return "Put the API key into its own field, not into the URL (user:password@ would end up in logs and exports)." if u.username or u.password else ""
-
-
 def settings_from_body(body: dict) -> BenchSettings:
     d = BenchSettings()
 
@@ -150,7 +144,7 @@ def settings_from_body(body: dict) -> BenchSettings:
     # first is the scalar the run is known by, the list (only when there are several) spans the batch
     max_tokens = parse_values(body.get("max_tokens", ""), int, "max_tokens", 1)
     temps = parse_values(body.get("temperature", ""), float, "temperature", 0)
-    num_ctx = parse_values(body.get("num_ctx", ""), int, "num_ctx", 128)
+    num_ctx, num_ctx_auto = parse_num_ctx(body.get("num_ctx", ""))
     timeouts = parse_values(body.get("request_timeout", ""), float, "request_timeout", 1)
     raw_think = body.get("thinking", "")
     think = [t for t in dict.fromkeys(raw_think if isinstance(raw_think, list) else [raw_think]) if valid_thinking(t)]
@@ -160,6 +154,9 @@ def settings_from_body(body: dict) -> BenchSettings:
         temperature=temps[0] if temps else d.temperature,
         temperature_values=temps if len(temps) > 1 else [],
         num_ctx_values=num_ctx,  # (a single value counts, too: it overrides the endpoint's num_ctx; several make a batch)
+        num_ctx_auto=num_ctx_auto,
+        other_models=body.get("other_models") if body.get("other_models") in OTHER_MODELS else d.other_models,
+        disturbed=body.get("disturbed") if body.get("disturbed") in DISTURBED else d.disturbed,
         repetitions=max(1, num("repetitions", int, d.repetitions)),
         concurrency_levels=levels or d.concurrency_levels,
         requests_per_level=max(1, num("requests_per_level", int, d.requests_per_level)),
@@ -170,22 +167,8 @@ def settings_from_body(body: dict) -> BenchSettings:
         thinking=think[0] if think else "",
         thinking_values=think if len(think) > 1 else [],
         escape_word="random" if body.get("escape_word") == "random" else "",
+        stop_loops=body.get("stop_loops", d.stop_loops) is not False,
     )
-
-
-# the Whole test settings a model may have of its own in the Test tab (anything else sent is ignored)
-MODEL_PARAM_KEYS = ("max_tokens", "temperature", "thinking", "num_ctx", "request_timeout")
-
-
-def clean_model_params(raw) -> dict[str, dict]:
-    """{model: {setting: value}} of the overrides that are really set; an empty value means "like whole test"."""
-    out = {}
-    for model, params in (raw if isinstance(raw, dict) else {}).items():
-        keep = {k: v for k, v in (params if isinstance(params, dict) else {}).items()
-                if k in MODEL_PARAM_KEYS and v not in ("", None, [])}
-        if keep:
-            out[str(model)] = keep
-    return out
 
 
 def mask_hosts(request: web.Request, data, runs: list[dict] | None = None):
@@ -214,7 +197,8 @@ def run_detail(db, run_id: int) -> dict | None:
     settings = json.loads(run["settings"])
     th = storage.thinking_stats(db, run_id)
     return {
-        "run": dict(run) | {"settings": settings, "context_label": storage.context_label(settings),
+        "run": dict(run) | {"settings": settings, "context_label": storage.context_label(settings), "runtime_s": storage.run_seconds(run),
+                            "usable": storage.run_usable(db, run_id, settings),  # (the colour of "Why this run stopped", like in the list)
                             "problems": storage.run_problems(db, run_id) if run["status"] == "running" else 0,
                             "placement_label": placement.label(settings.get("placement")),
                             "thinking_label": storage.thinking_label(settings, th, short=True),
@@ -261,6 +245,7 @@ class BenchState:
         self.status = ""
         self.title = ""
         self.phase = ""  # what the test does now (the live output has something to show in "single" and "session")
+        self.model = ""  # "endpoint · model" of the current phase (a batch tests one model after the other)
         self.out = {"id": 0, "title": ""}  # the current request; its text is in `parts`
         self.parts: dict[str, list[str]] = {"think": [], "text": []}
         self.watchers: set[asyncio.Queue] = set()  # the open live output streams (/api/bench/stream)
@@ -287,7 +272,7 @@ class BenchState:
         elif kind == "result":
             self.write(result_line(d["prompt"], d["rep"], d["result"], d.get("word", "")))
         elif kind == "phase":
-            self.phase = d["name"]
+            self.phase, self.model = d["name"], d.get("model", "")
             if d["name"] in QUIET_PHASES:  # nothing streams now: a stream opened or reopened later must not replay the last request
                 self.flush()
                 self.out = {"id": self.out["id"] + 1, "title": ""}
@@ -353,7 +338,7 @@ class BenchState:
         self.flush()
         self.out = {"id": self.out["id"] + 1, "title": ""}
         self.parts = {"think": [], "text": []}
-        self.phase = ""
+        self.phase = self.model = ""
         self.push({"k": "start"} | self.output())
         self.write(title)
 
@@ -380,7 +365,7 @@ class BenchState:
         else:
             out = self.output()
         return {
-            "running": self.running, "status": self.status, "title": self.title, "run_id": self.run_id, "phase": self.phase,
+            "running": self.running, "status": self.status, "title": self.title, "run_id": self.run_id, "phase": self.phase, "model": self.model,
             "done": self.done, "total": self.total, "sample": self.sample,
             "log": [x for x in self.log if x["seq"] > since], "seq": self.seq, "out": out, "boot": BOOT_ID,
             # a test started by another process (command line or a second server) on the same data
@@ -488,22 +473,9 @@ async def models(request: web.Request) -> web.Response:
     except Exception as ex:
         return error(f"{ep.name}: cannot list models ({type(ex).__name__}). {api_error_hint(ex)}", 502)
     cfg = load_config()
-    hints = stored_hints(cfg, ep.name, names)
+    hints = storage.stored_hints(cfg, ep.name, names)
     return web.json_response({"models": names, "selected": ep.selected_models,
                               "params": cfg.model_params.get(ep.name) or {}} | hints)
-
-
-def stored_hints(cfg, endpoint: str, names: list[str]) -> dict:
-    """What is known about the models of an endpoint without asking the server: the reasoning and capabilities that earlier
-    runs found (the model's own reasoning query overrides it)."""
-    db = storage.connect()
-    try:
-        reasoning = storage.reasoning_hints(db, endpoint)
-        caps = storage.capability_hints(db, endpoint)
-    finally:
-        db.close()
-    reasoning.update({m: r | {"source": "query"} for m, r in (cfg.reasoning.get(endpoint) or {}).items() if m in names})
-    return {"reasoning": {m: reasoning[m] for m in names if m in reasoning}, "capabilities": {m: caps[m] for m in names if m in caps}}
 
 
 @routes.get("/api/models/hints")
@@ -512,7 +484,7 @@ async def model_hints(request: web.Request) -> web.Response:
     cfg = load_config()
     if cfg.endpoint(request.query.get("endpoint", "")) is None:
         return error("Unknown endpoint.", 404)
-    return web.json_response(stored_hints(cfg, request.query["endpoint"], request.query.getall("model", [])))
+    return web.json_response(storage.stored_hints(cfg, request.query["endpoint"], request.query.getall("model", [])))
 
 
 _DETAILS_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}  # (endpoint, url, model) -> (time, details)
@@ -617,9 +589,13 @@ async def safety_notice(request: web.Request) -> web.Response:
 @routes.get("/api/selection")
 async def get_selection(_: web.Request) -> web.Response:
     """Facets of the prompt selection (language, group, kind) with their labels, and the default selection."""
-    return web.json_response({"facets": selection_facets(all_prompts()), "default": DEFAULT_SELECTION,
+    prompts = all_prompts()
+    return web.json_response({"facets": selection_facets(prompts), "default": DEFAULT_SELECTION,
+                              "presets": {n: {"label": label, "sel": preset_selection(n, prompts), "load": load}
+                                          for n, (label, _rule, load) in PRESETS.items()},
                              "capabilities_default": True, "version": __version__,
-                              "promptset": PROMPTSET_VERSION})
+                              "promptset": PROMPTSET_VERSION, "promptset_compatible_from": PROMPTSET_COMPATIBLE_FROM,
+                              "promptset_outdated": list(PROMPTSET_OUTDATED)})
 
 
 @routes.get("/api/sandbox")
@@ -649,15 +625,23 @@ async def save_prompt(request: web.Request) -> web.Response:
     difficulty = str(body.get("difficulty") or "easy")
     if difficulty not in DIFFICULTIES:
         return error(f"Unknown difficulty '{difficulty}'.")
-    # tools and turns are not edited in the form: keep those of the prompt it was opened from
+    # tools and turns are not edited in the form: keep those of the prompt it was opened from (schema and answer
+    # limit too, when the request does not carry them)
     base = existing or next((p for p in prompts if p.id == body.get("base")), None)
     images = body["images"] if isinstance(body.get("images"), list) else (base.images if base else [])
     if missing := [str(n) for n in images if not image_exists(str(n))]:
         return error(f"Unknown image(s): {', '.join(missing)} - upload them again.")
+    schema = body["schema"] if "schema" in body else (base.schema if base else {})
+    if not isinstance(schema, dict):
+        return error("The JSON schema must be a JSON object, for example {\"type\": \"object\", ...}.")
+    tokens = body["answer_tokens"] if "answer_tokens" in body else (base.answer_tokens if base else 0)
+    if isinstance(tokens, bool) or not isinstance(tokens, int) or not 0 <= tokens <= 100000:
+        return error("Answer limit: a whole number of tokens from 0 (none) to 100000.")
     new = Prompt(pid, str(body.get("name", "")).strip() or pid, str(body.get("category", "")).strip() or "custom", text,
                  expected=str(body.get("expected", "")).strip(), check=mode,
                  images=[str(n) for n in images], tools=base.tools if base else [], turns=base.turns if base else [],
-                 session=base.session if base else {}, lang=lang, difficulty=difficulty)
+                 session=base.session if base else {}, lang=lang, difficulty=difficulty,
+                 schema=schema, answer_tokens=tokens)
     with edit_custom_prompts() as custom:
         custom[:] = [p for p in custom if p.id != pid] + [new]
     storage.invalidate_list_cache()  # a changed expected answer/check changes stored runs' check scores
@@ -668,7 +652,7 @@ async def save_prompt(request: web.Request) -> web.Response:
 PROMPTS_FORMAT = "llm-probe-prompts"
 _ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")  # ids end up in URLs and selectors
 _ENTRY_FIELDS = ("id", "name", "category", "text", "expected", "check", "images", "tools", "turns", "session", "lang",
-                 "difficulty", "provenance")  # what a custom prompt may carry (no builtin / adaptive)
+                 "difficulty", "provenance", "schema", "answer_tokens")  # what a custom prompt may carry (no builtin / adaptive)
 
 
 @routes.get("/api/prompts/export")
@@ -702,7 +686,7 @@ def _parse_import(data) -> tuple[list[dict], dict[str, bytes], list[str]]:
         except (binascii.Error, ValueError, TypeError):
             raise ValueError(f"Image '{name}' in the file is damaged.") from None
     entries, problems, seen = [], [], set()
-    for raw in data["prompts"]:
+    for raw in upgrade_legacy(data["prompts"]):  # names renamed since the file was written (prompts.LEGACY_NAMES)
         pid = str(raw.get("id", "")) if isinstance(raw, dict) else ""
         why = ("not a prompt" if not isinstance(raw, dict) else "unsafe or missing id (letters, digits, _ . - only, up to 64)"
                if not _ID_RE.fullmatch(pid) else "duplicate id in the file" if pid in seen
@@ -710,6 +694,9 @@ def _parse_import(data) -> tuple[list[dict], dict[str, bytes], list[str]]:
                else f"unknown check mode '{raw.get('check')}'" if str(raw.get("check") or "") not in CHECK_MODES
                else f"unknown language '{raw.get('lang')}'" if str(raw.get("lang") or "") and str(raw.get("lang")) not in LANGUAGES
                else f"unknown difficulty '{raw.get('difficulty')}'" if str(raw.get("difficulty") or "easy") not in DIFFICULTIES
+               else "schema must be a JSON object" if not isinstance(raw.get("schema", {}), dict)
+               else "answer_tokens must be a whole number from 0 to 100000" if not (isinstance(raw.get("answer_tokens", 0), int)
+                                                                                    and 0 <= raw.get("answer_tokens", 0) <= 100000)
                else "")
         if why:
             problems.append(f"{pid or '(no id)'}: {why}")
@@ -871,6 +858,7 @@ def run_row(db, r, caps) -> dict:
     return ({k: r[k] for k in ("id", "started", "finished", "status", "endpoint", "kind", "base_url", "model",
                                   "note", "gpu_info")}
                | {"label": storage.run_label(r), "avg_tps": tps, "avg_ttft": ttft, "avg_ttfa": ttfa, "peak": peak,
+                  "runtime_s": storage.run_seconds(r),  # a resumed run: the sum of its parts, not the pause between them
                   "check_score": score, "version": settings.get("version"),
                   "promptset": settings.get("promptset"),
                   "capable": storage.run_capabilities(settings, caps.get(r["id"])),
@@ -894,7 +882,7 @@ def run_row(db, r, caps) -> dict:
                   "settings": {k: settings.get(k) for k in ("max_tokens", "temperature", "repetitions",
                                                              "concurrency_levels", "requests_per_level",
                                                              "request_timeout", "run_single", "run_concurrency",
-                                                             "thinking", "warmup_s", "error")}
+                                                             "thinking", "warmup_s", "error", "segments", "disturbances")}
                   | {"prompts": len(settings.get("prompts") or []),
                      "num_ctx": (settings.get("context") or {}).get("num_ctx"),  # what was asked for (Ollama), None = not set
                      "model_info": settings.get("model_info")}})
@@ -1002,6 +990,46 @@ async def show_responses(request: web.Request) -> web.Response:
     finally:
         db.close()
     return web.json_response(out)
+
+
+def _cell(value: str) -> str:
+    """A CSV cell a spreadsheet does not run as a formula: model answers are untrusted text."""
+    return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
+@routes.get("/api/nonconform")
+async def nonconform(request: web.Request) -> web.Response:
+    """The classification answers that do not follow the answer format (no JSON, field missing, a value outside the
+    schema, cut off), for checking by hand: ?runs=11,12 (up to MAX_RESPONSE_RUNS); &format=csv downloads them."""
+    try:
+        ids = list(dict.fromkeys(int(x) for x in request.query["runs"].split(",") if x.strip()))
+    except (KeyError, ValueError):
+        return error("Parameter runs (comma-separated run ids) is required.")
+    if not 1 <= len(ids) <= MAX_RESPONSE_RUNS:
+        return error(f"List the answers of 1 to {MAX_RESPONSE_RUNS} runs.")
+    db = storage.connect()
+    try:
+        runs = [storage.get_run(db, r) for r in ids]
+        if any(r is None for r in runs):
+            return error("Unknown run.", 404)
+        checked, rows = 0, []
+        for run in runs:
+            n, found = storage.nonconform_answers(db, run["id"])
+            checked += n
+            rows += [{"run": run["id"], "model": run["model"], **x} for x in found]
+    finally:
+        db.close()
+    if request.query.get("format") == "csv":
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["run", "model", "prompt", "name", "images", "lang", "rep", "field", "reason", "answer"])
+        for x in rows:
+            w.writerow([x["run"], _cell(x["model"]), _cell(x["prompt"]), _cell(x["name"]), _cell(" ".join(x["images"])),
+                        x["lang"], x["rep"], _cell(x["field"]), _cell(x["reason"]), _cell(x["text"])])
+        name = f"llm-probe-nonconform-{'-'.join(map(str, ids))}.csv"
+        return web.Response(text=buf.getvalue(), content_type="text/csv", charset="utf-8",
+                            headers={"Content-Disposition": f'attachment; filename="{name}"'})
+    return web.json_response({"checked": checked, "rows": rows})
 
 
 @routes.get("/api/compare")
@@ -1148,6 +1176,8 @@ async def bench_start(request: web.Request) -> web.Response:
             return error(f"{m}: {e}")
     if not ep or not models:
         return error("Select an endpoint and at least one model.")
+    if not ep.ollama_like and any(s.num_ctx_auto for s in [settings, *per_model.values()]):
+        return error("Context size 'auto' works with Ollama only: other servers set the context when they start.")
     if (n := sum(len(batch_plan(ep, per_model.get(m, settings))) for m in models)) > MAX_BATCH_RUNS:
         return error(f"{n} runs (models x values) is more than the {MAX_BATCH_RUNS} a batch may have - use fewer values.")
     if prompts and not settings.run_single and not settings.run_concurrency and not any(p.session for p in prompts):
@@ -1163,6 +1193,48 @@ async def bench_start(request: web.Request) -> web.Response:
     what = models[0] if len(models) == 1 else f"batch of {len(models)} models"
     sel = " · ".join(filter(None, [f"{len(prompts)} prompts" if prompts else "", "capabilities" if capabilities else ""]))
     state.start(runner, f"[b]Starting test[/] {ep.name} ({ep.kind}) · {Text(what).markup} · {sel}", lock)
+    return web.json_response({"ok": True})
+
+
+@routes.get("/api/runs/{id:\\d+}/resume")
+async def resume_plan(request: web.Request) -> web.Response:
+    """What resuming the run would do (resume.plan): blockers, warnings, the missing work."""
+    db = storage.connect()
+    sweep_interrupted(request, db)  # a run left 'running' by a stopped program becomes resumable
+    try:
+        return web.json_response(resume.plan(db, int(request.match_info["id"]), load_config()))
+    finally:
+        db.close()
+
+
+@routes.post("/api/bench/resume")
+async def bench_resume(request: web.Request) -> web.Response:
+    """Resume an aborted run: only the missing work, with the run's own settings, added to the same run."""
+    state: BenchState = request.app["bench"]
+    if state.running:
+        return error("A test is already running.", 409)
+    body = await request.json()
+    try:
+        run_id = int(body.get("run_id"))
+    except (TypeError, ValueError):
+        return error("Which run? (run_id)")
+    db = storage.connect()
+    try:
+        cfg = load_config()
+        p = resume.plan(db, run_id, cfg)
+        if not p["ok"]:
+            return error("This run cannot be resumed: " + "; ".join(p["blockers"]))
+        ep = cfg.endpoint(p["endpoint"])
+        if (lock := take_lock(ep, [p["model"]], "test", body.get("force"))) is None:
+            return await locked(ep, "test")
+        try:
+            runner, _ = resume.runner(db, run_id, cfg, state.emit)
+        except ValueError as e:
+            lock.release()
+            return error(f"This run cannot be resumed: {e}")
+    finally:
+        db.close()
+    state.start(runner, f"[b]Resuming run #{run_id}[/] {p['endpoint']} · {Text(p['model']).markup} · " + "; ".join(p["todo"]), lock)
     return web.json_response({"ok": True})
 
 

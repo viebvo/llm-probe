@@ -49,16 +49,16 @@ def prepare(pg, name: str) -> int:
         return 560
     if name == "run-details":
         # the gauges are the point of this picture: the run of a model that sees images (all gauges filled), scrolled to the Quality box
-        pg.evaluate("showTab('runs')"); pg.wait_for_timeout(1000); pg.evaluate("selectRun(2)"); pg.wait_for_timeout(3500)
+        pg.evaluate("showTab('runs')"); pg.wait_for_timeout(1000); pg.evaluate("selectRun(3)"); pg.wait_for_timeout(3500)
         pg.evaluate("(() => { const s = [...document.querySelectorAll('#tab-runs summary')].find((e) => e.textContent.trim().startsWith('Quality')); "
                     "window.scrollTo(0, s.getBoundingClientRect().top + scrollY - 78); })()")
         pg.wait_for_timeout(500)
         return 900
     if name == "compare":
-        pg.evaluate("setCompare([2,3,5,6])"); pg.evaluate("showTab('cmp')"); pg.wait_for_timeout(4500)
+        pg.evaluate("setCompare([1,3,6,7])"); pg.evaluate("showTab('cmp')"); pg.wait_for_timeout(4500)
         return 850
     if name == "responses":
-        pg.evaluate("setCompare([2,3])"); pg.evaluate("showTab('ans')"); pg.wait_for_timeout(4000)
+        pg.evaluate("showResponses([1,3])"); pg.wait_for_timeout(4000)
         return 850
     raise ValueError(name)
 

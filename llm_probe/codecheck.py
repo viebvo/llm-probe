@@ -1,5 +1,5 @@
-"""Answer checks that need more than comparing lines: the code of `code_py_*` (run in the sandbox against fixed tests) and
-the error summary of `long_ctx_*` (the truth is computed from the same generated log the prompt contains).
+"""Answer checks that need more than comparing lines: the code of `code_py_*` (run in the sandbox against fixed tests), the
+edit blocks of the codebase tasks (codebase.py) and the error summary of `long_ctx_*` (the truth is computed from the same generated log the prompt contains).
 
 Both give a CheckResult like the line checks ("n/3", "n/4"), so they show up in the Check column and the exports. Running
 model code is slow (a sandbox process per answer), so results are kept in a small cache file next to the database.
@@ -12,7 +12,7 @@ import json
 import re
 import threading
 
-from .check import CheckItem, CheckResult, _without_reasoning as strip_thinking  # (keeps the code fences of an answer that is all code)
+from .check import CheckItem, CheckResult, parse_code, _without_reasoning as strip_thinking  # (keeps the code fences of an answer that is all code)
 from .config import DATA_DIR
 
 CACHE_FILE = DATA_DIR / "check_cache.jsonl"
@@ -113,7 +113,7 @@ def _module(response: str) -> str:
     parts = []
     for b in blocks:
         try:
-            tree = ast.parse(b)
+            tree = parse_code(b)
         except SyntaxError:
             continue  # a directory tree, a shell line, ...
         keep = []
@@ -157,6 +157,22 @@ def code_check(response: str, expected: str = "") -> CheckResult:
         ("parses a valid line", "a valid line gives a dataclass with ip, method, path, status, bytes, user agent", got.get("valid") == "ok"),
         ("rejects an invalid line", "an invalid line raises or returns None", got.get("invalid") == "ok"),
         ("three tests", "at least 3 pytest test functions", tests >= 3)])
+
+
+# ------------------------------------------------------------------------------------------------ codebase edits
+
+def patch_check(response: str, expected: str) -> CheckResult:
+    """codebase_*: the answer's edit blocks applied to the project, its tests and the task's tests run in the sandbox
+    (see codebase.py). expected = the task id. Three items: solves the task, breaks nothing, keeps the rules."""
+    from . import codebase
+    if not strip_thinking(response).strip():
+        rows = codebase.items({"error": "no answer", "new_n": 1, "new_ok": 0, "old_n": 0, "old_ok": 0, "rules": [], "failed": {}})
+        return CheckResult(exact=False, correct=0, total=3, answered=False,
+                           items=[CheckItem(exp, None, False, label) for label, exp, _, _ in rows])
+    result = _cached(_key("patch:" + codebase.fingerprint(expected), expected, response), lambda: codebase.evaluate(expected, response))
+    rows = codebase.items(result)
+    items = [CheckItem(exp, exp if ok else (why or None), ok, label) for label, exp, ok, why in rows]
+    return CheckResult(exact=all(i.ok for i in items), correct=sum(i.ok for i in items), total=len(items), items=items)
 
 
 # ------------------------------------------------------------------------------------------------ log summary

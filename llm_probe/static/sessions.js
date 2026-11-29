@@ -276,8 +276,9 @@ function segBar(t, scale, color, h, label = "") {
   const ttft = t.ttft ?? 0, pct = (v) => `${(Math.max(0, v) / scale * 100).toFixed(2)}%`;
   const first = `<div class="seg-ttft" style="width:${pct(ttft)}" title="${label}Time to first token: ${fmt(ttft, 2)} s"></div>`;
   if (t.ttfa == null) {
-    const cut = t.cut || (t.cut_time ? "time" : t.cut_tokens ? "tokens" : "");
-    const why = cut === "time" ? "cut off at the time limit while reasoning" : cut === "tokens" ? "cut off at max_tokens while reasoning" : "no answer (only reasoning)";
+    const cut = t.cut || (t.cut_time ? "time" : t.cut_tokens ? "tokens" : t.cut_loop ? "loop" : "");
+    const why = cut === "time" ? "cut off at the time limit while reasoning" : cut === "tokens" ? "cut off at max_tokens while reasoning"
+      : cut === "loop" ? "stopped while reasoning: it went into a loop" : "no answer (only reasoning)";
     return `<div class="segs" style="height:${h}px">${first}<div class="seg-cut" style="width:${pct(t.total - ttft)}" ` +
       `title="${label}${why} - no answer: ${fmt(t.total - ttft, 2)} s after the first token (total ${fmt(t.total, 2)} s)"></div></div>`;
   }
@@ -329,7 +330,7 @@ const TIME_THEMES = [
     { id: "q-" + k, title: "Quality: " + label, note: "answers checked", of: (p) => promptGroup(p) === "quality" && promptKind(p) === k })),
   { id: "q-other", title: "Quality: other", note: "answers checked",
     of: (p) => promptGroup(p) === "quality" && !["text", "vision", "tools", "safety"].includes(promptKind(p)) },
-  { id: "reliability", title: "Reliability", note: "faithful to the source, failures announced", of: (p) => promptGroup(p) === "reliability" },
+  { id: "truth_faith", title: "Truthfulness & faithfulness", note: "true in the world, true to the source, failures announced", of: (p) => promptGroup(p) === "truth_faith" },
 ];
 function promptKind(id) { return (lookupPrompt(id) || {}).kind || "text"; }
 function timeBreakdown(runs, prompts) {

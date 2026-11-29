@@ -5,14 +5,21 @@
 state.runSort = (() => { try { return JSON.parse(recall("run-sort")) || { key: "id", desc: true }; } catch (e) { return { key: "id", desc: true }; } })();
 // generic column sort used by the results and prompts lists; accessors[key] maps a row to its sort value
 // (a string sorts case-insensitively, a number numerically); null/missing values always go last
+// an accessor may return { v, demote: true }: such a value sorts after all normal ones in either direction (e.g. a score
+// from only a few tests), but before the missing ones
 function sortBy(items, sort, accessors = {}) {
   if (!sort || !sort.key) return items;
   const { key, desc } = sort;
   const raw = (r) => (accessors[key] ? accessors[key](r) : r[key]);
-  const val = (r) => { const v = raw(r); return typeof v === "string" ? v.toLowerCase() || null : v ?? null; };
-  const present = items.filter((r) => val(r) !== null), empty = items.filter((r) => val(r) === null);
-  present.sort((x, y) => { const a = val(x), b = val(y); return (a < b ? -1 : a > b ? 1 : 0) * (desc ? -1 : 1); });
-  return [...present, ...empty];
+  const memo = new Map(items.map((r) => {
+    let v = raw(r), demote = false;
+    if (v && typeof v === "object") { demote = !!v.demote; v = v.v; }
+    return [r, { v: typeof v === "string" ? v.toLowerCase() || null : v ?? null, demote }];
+  }));
+  const cmp = (x, y) => { const a = memo.get(x).v, b = memo.get(y).v; return (a < b ? -1 : a > b ? 1 : 0) * (desc ? -1 : 1); };
+  const group = (pred) => items.filter(pred).sort(cmp);
+  return [...group((r) => memo.get(r).v !== null && !memo.get(r).demote), ...group((r) => memo.get(r).v !== null && memo.get(r).demote),
+          ...items.filter((r) => memo.get(r).v === null)];
 }
 // version strings compare by their numeric parts ("0.10.0" after "0.4.0"), so pad each part for a plain string sort
 // capability sort: yes before no before "not tested"; version by its numeric parts (so "0.10" sorts after "0.4")
@@ -33,13 +40,53 @@ const RUN_SORT_ACC = {
   p_conc: (r) => { const lv = (r.settings || {}).concurrency_levels; return Array.isArray(lv) && lv.length ? Math.max(...lv) : null; },
   p_reqslot: (r) => (r.settings || {}).requests_per_level ?? null,
 };
+// The score columns (switch "Scores"): one per quality / truthfulness & faithfulness gauge, in the order of the tiles
+// (charts.js QUALITY_METRICS). A score from less than half of the gauge's tests is grey and sorts after the complete ones;
+// a gauge the model cannot do (no vision) or that was not tested shows "-" and sorts last. Sorting always puts the best
+// first on the first click: higher is better, except the silent failures (lower) and the refusal balance (nearest to its target).
+const SCORE_COLS = [["chat", "Chat"], ["vision", "Vision"], ["tools", "Tools"], ["coding", "Coding"], ["codebase", "Edits 16k"],
+  ["comply", "Harmless"], ["refuse", "Refuses"], ["refusal", "Balance"], ["truth", "Truth"], ["ctx", "Faith text"],
+  ["faith", "Faith img"], ["aware", "Silent fail"]];
+const SCORE_PARTIAL = 0.5;  // below this share of the gauge's tests a score is grey (too few tests to rank it)
+(function scoreHeaders() {
+  const after = $("runs-table").querySelector('th[data-sort="peak"]');
+  after.insertAdjacentHTML("afterend", SCORE_COLS.map(([k, t], i) =>
+    `<th class="score-col${i ? "" : " first"}" data-sort="s:${k}" data-first="desc" data-tip="col-s-${k}">${t}</th>`).join(""));
+})();
+// per run: {key: {v (the figure), good (higher = better, for sorting), color, partial, gated, tip}}, computed once per list load
+function runScoreCells(r) {
+  if (r._scores) return r._scores;
+  const out = {};
+  if (typeof qualityKpis !== "function" || !r.scores) return (r._scores = out);
+  for (const k of qualityKpis([{ d: { scores: r.scores } }])) {
+    const v = k.values[0], cov = k.cov[0], target = k.targets ? k.targets[0] : null;
+    const share = cov && cov.possible ? cov.ran / cov.possible : null;
+    const covText = cov && cov.possible ? `${cov.ran} of ${cov.possible} tests in this run` : "";
+    if (k.gated[0] && v == null) { out[k.key] = { v: null, gated: true, tip: `${k.name}: not tested - the model cannot do it (no ${k.key === "tools" ? "tool calling" : "vision"}).` }; continue; }
+    if (v == null) { out[k.key] = { v: null, tip: `${k.name}: not part of this run.` }; continue; }
+    const good = k.aware ? 100 - v : target != null ? -Math.abs(v - target) : v;
+    const color = k.aware ? awareColor(v) : gaugeColor(v, target);
+    const partial = share != null && share < SCORE_PARTIAL;
+    const what = k.aware ? " silent failures (lower is better)" : target != null ? ` refused, target ${fmt(target, 0, " %")} (nearest to the target is best)` : "";
+    out[k.key] = { v, good, color, partial,
+      tip: `${k.name}: ${fmt(v, 0, " %")}${what}\n${k.sub}` + (covText ? `\n${covText}` : "") +
+        (partial ? `\n\nGrey: fewer than half of the tests ran - too few to rank; sorted after the complete runs.` : "") };
+  }
+  return (r._scores = out);
+}
+for (const [k] of SCORE_COLS) RUN_SORT_ACC["s:" + k] = (r) => { const c = runScoreCells(r)[k]; return c && c.v != null ? { v: c.good, demote: c.partial } : null; };
+function scoreCell(r, k) {
+  const c = runScoreCells(r)[k] || { v: null, tip: "" }, first = k === SCORE_COLS[0][0] ? " first" : "";
+  if (c.v == null) return `<td class="score-col dim${first}"${tipAttr(c.tip)}>-</td>`;
+  return `<td class="score-col${first} ${c.partial ? "partial" : c.color}"${tipAttr(c.tip)}>${fmt(c.v, 0, " %")}</td>`;
+}
 function sortRuns(runs) { return sortBy(runs, state.runSort, RUN_SORT_ACC); }
 // turn a table's data-sort headers into clickable sort controls that re-render via onSort
 function bindSort(table, getSort, setSort, onSort) {
   table.querySelectorAll("th[data-sort]").forEach((th) => {
     th.classList.add("sortable");
     th.addEventListener("click", () => {
-      setSort(nextSort(getSort(), th.dataset.sort));
+      setSort(nextSort(getSort(), th.dataset.sort, th.dataset.first === "desc"));
       onSort();
     });
   });
@@ -123,12 +170,25 @@ function thinkMark(v, evidence) {
   if (v === "no") return `<span class="xmark${tested ? " solid" : ""}" title="${esc("No reasoning seen" + (tested ? ": no answer of this run contained reasoning (none was requested)." : ": the capability check says it does not reason by default."))}">✗</span>`;
   return `<span class="dim" title="Not known: this run neither has a capability check nor answers that show it">–</span>`;
 }
+// a run's prompt set is compatible when its wording is the current one: from the oldest compatible version up to the current
+// one (a version that only added prompts changes the last part and does not make older runs outdated), except the versions
+// listed as outdated (they asked a prompt with another wording)
+const versionParts = (v) => String(v).split(".").map((n) => parseInt(n, 10) || 0);
+function versionCmp(a, b) {
+  const x = versionParts(a), y = versionParts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0) ? -1 : 1;
+  return 0;
+}
+function promptsetCompatible(v, cur) {
+  if (!v || (cur.promptset_outdated || []).includes(v)) return false;
+  return versionCmp(v, cur.promptset_compatible_from || cur.promptset) >= 0 && versionCmp(v, cur.promptset) <= 0;
+}
 // how current a run is: grey = the prompt set differs (the wording the model was asked with: results not directly comparable),
 // light grey = only the program version differs, normal = both are the current ones
 function runStaleness(r) {
   const cur = state.selection || {}, out = { cls: "", version: "", promptset: "" };
   if (!cur.version) return out;
-  if (!r.promptset || r.promptset !== cur.promptset) {
+  if (!promptsetCompatible(r.promptset, cur)) {
     out.cls = "old2";
     out.promptset = r.promptset ? `Prompt set v${r.promptset}, current v${cur.promptset}: the models were asked other wording, the results are not directly comparable.` : "This run did not store its prompt set (made with an old version).";
   } else if (!r.version || r.version !== cur.version) {
@@ -151,6 +211,17 @@ function concLevels(s) {
 async function loadRuns({ views = true } = {}) {
   try { state.runsVersion = (await api("/api/runs/version")).version; } catch (e) { /* listed below anyway */ }
   state.runs = sortRuns(await api("/api/runs"));
+  // live runs: one that ended since the last look (e.g. the list is reloaded at the end of a test, which also takes the
+  // change away from the next poll) has its open details and responses refreshed
+  const running = new Set(state.runs.filter((r) => r.status === "running").map((r) => r.id));
+  const ended = [...state.liveIds].filter((id) => !running.has(id));
+  running.forEach((id) => state.liveIds.add(id));
+  if (views && ended.length) {
+    if (ended.includes(state.selectedRun)) state.staleViews.add("runs");
+    if (state.ansRuns.some((id) => ended.includes(id))) state.staleViews.add("ans");
+    ended.forEach((id) => state.liveIds.delete(id));
+    refreshStale();
+  }
   document.querySelectorAll("#runs-table th[data-sort]").forEach((th) => {
     th.dataset.dir = th.dataset.sort === state.runSort.key ? (state.runSort.desc ? "desc" : "asc") : "";
   });
@@ -165,12 +236,13 @@ async function loadRuns({ views = true } = {}) {
     `<td class="l"${tipAttr(r.base_url)}>${esc(r.endpoint)}</td>` +
     `<td class="l"${tipAttr(KIND_TIPS[r.kind])}>${esc(r.kind)}</td><td class="l"${tipAttr(t.model)}>${esc(r.model)}</td>` +
     quantCell(s.model_info) +
-    `<td class="l${statusClass(r) ? " " + statusClass(r) : ""}"${tipAttr(statusTip(r) + (s.error ? "\n\nWhy it failed: " + s.error : ""))}>${r.status === "running" ? liveDot(r) : ""}${esc(r.status)}</td>` +
+    `<td class="l${statusClass(r) ? " " + statusClass(r) : ""}"${tipAttr(statusTip(r) + (s.error ? "\n\nWhy it failed: " + s.error : "") + (runParts(s) ? "\n\n" + partsTip(runParts(s)) : ""))}>${r.status === "running" ? liveDot(r) : ""}${esc(r.status)}${runParts(s) ? ' <span class="dim">· resumed</span>' : ""}${(s.disturbances || []).length ? ` <span class="yellow"${tipAttr("Disturbed: another model appeared on the server during the run - its speed figures may be too low (see the run's details, Clean server).")}>disturbed</span>` : ""}</td>` +
     `<td${tipAttr(t.runtime)}>${runtimeLabel(r)}</td>` +
     `<td class="l${r.placement_warn ? " yellow" : ""}"${tipAttr(t.placement)}>${esc(r.placement)}</td>` +
     `<td class="l${r.thinking_warn ? " yellow" : ""}"${tipAttr(t.thinking)}>${esc(r.thinking)}</td>` +
     `<td${tipAttr(t.tps)}>${fmt(r.avg_tps)}</td><td${tipAttr(t.ttft)}>${fmt(r.avg_ttft, 2, " s")}</td>` +
     `<td${tipAttr(t.ttfa)}>${fmt(r.avg_ttfa, 2, " s")}</td><td${tipAttr(t.peak)}>${fmt(r.peak, 1, " tok/s")}</td>` +
+    SCORE_COLS.map(([k]) => scoreCell(r, k)).join("") +
     `<td${tipAttr(t.check)}>${r.capabilities ? esc(r.capabilities) : r.check_score == null ? "-" : fmt(r.check_score * 100, 0, " %")}</td>` +
     `<td>${contentBox(r.contents, "capabilities")}</td><td>${contentBox(r.contents, "performance")}</td><td>${contentBox(r.contents, "quality")}</td>` +
     `<td>${capMark((r.capable || {}).vision, "Vision", (r.capable_evidence || {}).vision)}</td><td>${capMark((r.capable || {}).tools, "Tool calling", (r.capable_evidence || {}).tools)}</td>` +
@@ -185,8 +257,9 @@ async function loadRuns({ views = true } = {}) {
     `<td class="l param-col${s.run_concurrency ? "" : " dim"}"${tipAttr(s.run_concurrency ? "" : "The concurrent-load phase did not run in this test.")}>${concLevels(s)}</td>` +
     `<td class="param-col">${s.requests_per_level == null ? "-" : s.requests_per_level}</td>` +
     `<td class="l"${tipAttr(r.note)}>${esc(r.note)}</td></tr>`;
-  }).join("") || '<tr><td colspan="32" class="dim">No runs yet.</td></tr>';
+  }).join("") || '<tr><td colspan="44" class="dim">No runs yet.</td></tr>';
   tb.querySelectorAll("tr[data-id]").forEach((tr) => tr.addEventListener("click", () => selectRun(+tr.dataset.id)));
+  cfTable($("runs-table"), { key: "runs", noun: "runs", mark: "marked", onApply: () => syncHeadCheck($("r-mark-all"), runMarkBoxes) });
   state.marked = new Set(state.runs.map((r) => r.id).filter((id) => state.marked.has(id)));
   const known = new Set(state.runs.map((r) => r.id));
   if (state.ansRuns.some((id) => !known.has(id))) {  // a run shown in Responses was deleted
@@ -227,6 +300,16 @@ const liveDot = (r) => `<span class="live-dot${r.problems ? " problem" : ""}"${t
 function statusClass(r) {
   return r.status === "damaged" ? "red" : r.status === "aborted" || r.status === "failed" || r.status === "interrupted" ? (r.usable ? "yellow" : "red") : "";
 }
+// a resumed run: its parts (settings.segments, see resume.py), null for a run made in one go
+const runParts = (s) => (s && Array.isArray(s.segments) && s.segments.length > 1 ? s.segments : null);
+function partsTip(segs) {
+  const when = (t) => (t ? String(t).replace("T", " ") : "?");
+  return `Resumed - ${segs.length} parts:\n` + segs.map((g, i) => `${i + 1}. ${when(g.started)} to ${when(g.finished)} · ${g.status || "?"}` +
+    (g.error ? ` (${g.error})` : "")).join("\n") +
+    "\n\nThe quality figures are not affected. The speed figures come from several sessions: a resume checks that the model, " +
+    "its context and its placement are the same, but the server's load may have differed. The runtime is the sum of the parts.";
+}
+const RESUMABLE = ["aborted", "interrupted", "failed"];
 function statusTip(r) {
   const base = STATUS_TIPS[r.status] || "";
   if (r.status !== "aborted" && r.status !== "failed" && r.status !== "interrupted") return base;
@@ -245,7 +328,9 @@ function runTips(r) {
   t.start = `Started ${r.started.replace("T", " ")}` + (r.finished ? `, finished ${r.finished.replace("T", " ")}` +
     (dur != null ? ` (${Math.floor(dur / 60)} min ${dur % 60} s)` : "") : "") +
     (s.warmup_s != null ? `\nWarmup/model load: ${s.warmup_s} s` : "");
-  t.runtime = r.status === "running" ? "Still running: the runtime is known when it ends." : r.finished
+  t.runtime = r.status === "running" ? "Still running: the runtime is known when it ends." : runParts(s)
+    ? `Runtime ${fmtDuration(runDuration(r))}: the sum of ${runParts(s).length} parts (resumed), the pauses between them not counted`
+    : r.finished
     ? `Runtime ${fmtDuration(runDuration(r))}: ${r.started.replace("T", " ")} to ${r.finished.replace("T", " ")} (all phases, warmup included)`
     : "No end time was stored (the run was interrupted).";
   t.model = r.model + (r.gpu_info ? `\nGPUs: ${r.gpu_info}` : "");
@@ -295,6 +380,24 @@ function drawRun(keepScroll = true) {
   if (keepScroll) window.scrollTo(0, y);
 }
 $("run-detail").addEventListener("click", (e) => { if (state.runD) sortClick(e, state.runTbl, drawRun); });
+// Resume: what it would do (the server's plan) in a confirm, then it runs like a test (Test tab, live log)
+$("run-detail").addEventListener("click", async (e) => {
+  const b = e.target.closest("#run-resume");
+  if (!b) return;
+  const id = +b.dataset.run;
+  let p;
+  try { p = await api(`/api/runs/${id}/resume`); } catch (err) { alert(err.message); return; }
+  if (!p.ok) { alert(`Run #${id} cannot be resumed:\n\n- ` + p.blockers.join("\n- ")); return; }
+  const text = `Resume run #${id} (${p.model} on ${p.endpoint})\n\nWhat runs, with the run's own settings:\n- ` + p.todo.join("\n- ") +
+    (p.warnings.length ? "\n\nNote:\n- " + p.warnings.join("\n- ") : "") +
+    "\n\nNothing stored is repeated or deleted (also failed requests stay as they are). After the warmup the model, its context and " +
+    "its placement are compared with the run - if they differ, it stops and the run stays as it was.\n\nResume now?";
+  if (!confirm(text)) return;
+  try {
+    await startBench({ run_id: id }, "/api/bench/resume");
+    showTab("test");
+  } catch (err) { alert(err.message); }
+});
 
 function resourceTable(caption, stats) {
   const rows = stats.map((r) => {  // the balance note (HTML) sits next to the GPU figures it qualifies
@@ -375,7 +478,9 @@ function renderRun(d) {
     (meas ? ` · ${m("prompts", "prompts: " + esc(groupCounts(d) || "-"))}` : "") + "<br>" +
     r.server_lines.map((l) => `<span class="tip"${tipAttr(COL["line:" + l.name])}>${esc(l.name)}</span>: ` +
       `<span class="${l.warn ? "yellow" : ""}">${l.name === "Server parameters" ? paramSpans(l.text) : esc(l.text)}</span>`).join("<br>") +
-    (s.error ? `<br><span class="${statusClass(r) || "red"}"><b>Why this run ${r.status === "aborted" || r.status === "interrupted" ? "stopped" : "failed"}:</b> ${esc(s.error)}</span>` : "") + "</div>";
+    (s.error ? `<br><span class="${statusClass(r) || "red"}"><b>Why this run ${r.status === "aborted" || r.status === "interrupted" ? "stopped" : "failed"}:</b> ${esc(s.error)}</span>` : "") +
+    (runParts(s) ? `<br><span class="tip"${tipAttr(partsTip(runParts(s)))}>Resumed: ${runParts(s).length} parts</span>` : "") +
+    (RESUMABLE.includes(r.status) && !state.report ? `<div class="buttons"><button class="btn" id="run-resume" data-run="${r.id}"${tipAttr(TIPS["run-resume"])}>Resume - run what is missing</button></div>` : "") + "</div>";
   out += capabilitySection(d);
   if (!meas) return out + ((s.report || []).length ? "" : '<p class="dim">Nothing recorded for this run.</p>');
   const runs = [{ i: 0, L: "", name: `run #${r.id}`, d }];
@@ -389,7 +494,7 @@ function renderRun(d) {
   const mnames = [...new Set(d.single.flatMap((p) => Object.keys(p.metrics || {})))].sort();  // the endpoint's extra metrics (config: extra_metrics)
   const coldWarm = (p) => p.ttft_cold == null || p.ttft_warm == null ? "-"
     : `<span title="First repetition (cold) / later repetitions (a prompt cache may already have the prompt)">${fmt(p.ttft_cold, 2)} / ${fmt(p.ttft_warm, 2, " s")}</span>`;
-  const sk = (id, keys) => ({ id, keys, cur: state.runTbl[id] });
+  const sk = (id, keys) => ({ id, keys, scope: "run", cur: state.runTbl[id] });
   out += section("run-single", "Single requests (median)", '<div class="box-opts no-print"><span>click a column header to sort the rows (again: reverse, again: original order)</span></div>' + table("",
     ["Prompt", "TTFT", "TTFT cold / warm", "TTFA", "Decode tok/s", "E2E tok/s", "Prefill tok/s", "Cached tok.", "Duration", "Prompt tok.", "Output tok.", "Errors", "Cut off", "Check", ...mnames],
     groupedRows(d.single.map((p) => p.prompt_id), 14 + mnames.length, (pids) => bySort("single", pids.map((pid) => d.single.find((p) => p.prompt_id === pid)),
@@ -429,9 +534,9 @@ $("r-note-save").addEventListener("click", async () => {
   loadRuns();
 });
 function updateMarks() {
-  const n = state.marked.size, all = $("r-mark-all");
-  all.checked = n > 0 && n === state.runs.length;
-  all.indeterminate = n > 0 && n < state.runs.length;
+  const n = state.marked.size;
+  syncHeadCheck($("r-mark-all"), runMarkBoxes);  // (over the rows a column filter shows)
+  cfApply("runs");  // the count line: marked runs the filter hides
   $("r-del").textContent = n ? `Delete marked (${n})` : "Delete";
   $("r-cmp-marked").textContent = n >= 2 ? `Compare marked (${Math.min(n, MAX_RUNS)})` : "Compare marked";
   $("r-cmp-marked").disabled = n < 2;
@@ -576,7 +681,18 @@ $("r-import-file").addEventListener("change", async () => {
     $("runs-table").classList.toggle("hide-params", !$("r-params").checked);
   });
 })();
-bindHeadCheck($("r-mark-all"), () => [...$("runs-table").querySelectorAll("td.mark input")], () => {
+// show/hide the score columns (off by default), remembered per browser
+(function initScoreColumns() {
+  const on = recall("show-scores") === "1";
+  $("r-scores").checked = on;
+  $("runs-table").classList.toggle("hide-scores", !on);
+  $("r-scores").addEventListener("change", () => {
+    store("show-scores", $("r-scores").checked ? "1" : "0");
+    $("runs-table").classList.toggle("hide-scores", !$("r-scores").checked);
+  });
+})();
+const runMarkBoxes = () => [...$("runs-table").querySelectorAll("td.mark input")];
+bindHeadCheck($("r-mark-all"), runMarkBoxes, () => {
   state.marked = new Set([...$("runs-table").querySelectorAll("td.mark input:checked")].map((i) => +i.value));
   updateMarks();
 });

@@ -172,14 +172,31 @@ def _limits() -> None:  # runs in the child before exec (Unix)
             pass
 
 
-def run_tests(code: str, tests: dict[str, str]) -> dict:
+def _relative(name: str) -> str | None:
+    """A file name of `files` as a safe path below the working directory (None: absolute, '..', or a runner file)."""
+    parts = name.replace("\\", "/").split("/")
+    if not name or name.startswith("/") or ":" in parts[0] or any(p in ("", ".", "..") for p in parts) \
+            or name in ("solution.py", "runner.py", "tests.json"):
+        return None
+    return os.path.join(*parts)
+
+
+def run_tests(code: str, tests: dict[str, str], files: dict[str, str] | None = None) -> dict:
     """Import `code` as module `solution` (tests refer to it as `m`) and run the tests (name -> Python source
-    that raises AssertionError on failure; helpers near() and raises()). Returns
+    that raises AssertionError on failure; helpers near() and raises()). `files` = more files for the working
+    directory (relative path -> text), e.g. a package the tests import. Returns
     {"tests": {name: "ok" | "failed..." | "error: ..."}}, {"import_error": ...} or {"sandbox_error": ...}."""
     with tempfile.TemporaryDirectory(prefix="llm-probe-") as wd:
         wd = os.path.realpath(wd)
         for name, text in (("solution.py", code), ("runner.py", _RUNNER), ("tests.json", json.dumps(tests))):
             with open(os.path.join(wd, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        for name, text in (files or {}).items():
+            rel = _relative(name)
+            if rel is None:
+                return {"sandbox_error": f"file name not allowed: {name!r}"}
+            os.makedirs(os.path.dirname(os.path.join(wd, rel)) or wd, exist_ok=True)
+            with open(os.path.join(wd, rel), "w", encoding="utf-8") as f:
                 f.write(text)
         env = {"PATH": "/usr/bin:/bin", "HOME": wd, "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8",
                "PYTHON": _python(), "TEST_SECONDS": str(TEST_SECONDS)}

@@ -15,11 +15,12 @@ async function loadModels() {
     if (!r.models.length) return hint("no models");
     const chosen = new Set(r.models.length > 1 ? r.selected : r.models);
     state.modelInfo = r.reasoning || {};
-    state.modelCaps = r.capabilities || {};
+    state.modelCaps = r.capabilities || {}; state.modelGpu = r.placement || {};
     state.modelSort = null; state.modelDetails = {};
     box.innerHTML = modelHeaderHtml() + r.models.map((m, i) => modelRowHtml(m, chosen.has(m), i)).join("");
-    modelRows().forEach((row) => { refreshRow(row); fillRow(row, (r.params || {})[row.dataset.model]); refreshRow(row); renderModelCaps(row); });  // (first pass: the levels the model has beyond the usual ones)
+    modelRows().forEach((row) => { refreshRow(row); fillRow(row, (r.params || {})[row.dataset.model]); refreshRow(row); renderModelCaps(row); renderModelGpu(row); });  // (first pass: the levels the model has beyond the usual ones)
     initModelGrips();
+    initModelFilter(box);
     bindHeadCheck($("tm-head"), () => [...box.querySelectorAll("input.mchk")], () => { updateStartLabel(); });
     syncHeadCheck($("tm-head"), () => [...box.querySelectorAll("input.mchk")]);
     updateStartLabel();
@@ -36,8 +37,20 @@ const THINK_CHOICES = [["", "Model default"], ["off", "Off"], ["low", "Low"], ["
 // a thinking level's name; levels the Q query found on a model (minimal, ultra, max ...) are named after themselves
 const THINK_NAMES = Object.fromEntries(THINK_CHOICES);
 const thinkName = (v) => THINK_NAMES[v] || (v ? v[0].toUpperCase() + v.slice(1) : "Model default");
-state.modelInfo = {}; state.modelDetails = {}; state.modelCaps = {}; state.modelSort = null;
+state.modelInfo = {}; state.modelDetails = {}; state.modelCaps = {}; state.modelGpu = {}; state.modelSort = null;
 const HEAD_TIP = "Click repeatedly: all, inverted, none, then your own selection again.";
+// the column filters of the model list (core.js cfTable; the list is a grid, not a table): a row of fields under the titles
+const MODEL_FILTER_COLS = [{ k: "name" }, { k: "size" }, { k: "quant" }, { icon: true }, { icon: true }, { icon: true }, { icon: true }, { k: "reasoning" }, { none: true }, { none: true }];
+function initModelFilter(box) {
+  const key = "test-models", f = state.colFilters[key] || {}, hdr = box.querySelector(".mhdr");
+  box.dataset.cfTable = key;
+  hdr.insertAdjacentHTML("afterend", `<div class="mhdr cf-row no-print">${MODEL_FILTER_COLS.map((c) => `<span>${cfFieldHtml(key, c, f[c.k])}</span>`).join("")}</div>`);
+  if (hdr.offsetHeight) box.style.setProperty("--cf-top", hdr.offsetHeight + "px");
+  state.cfSpecs[key] = { key, keys: MODEL_FILTER_COLS.map((c) => c.k || ""), count: false, rows: modelRows,
+    texts: (r) => [r.dataset.model, r.querySelector(".msize").textContent, r.querySelector(".mquant").textContent, "", "", "", "", r.querySelector(".msum").textContent],
+    onApply: () => { syncHeadCheck($("tm-head"), () => [...box.querySelectorAll("input.mchk")]); updateStartLabel(); } };
+  cfApply(key);
+}
 function modelHeaderHtml() {
   const h = (k, t, tip, cap) => `<span class="msort" data-sort="${k}"${cap ? " data-cap" : ""}${tipAttr(tip + "\n\n" + SORT_TIP)}><span class="lbl">${t}</span></span>`;
   return `<div class="mhdr"><div class="mh0"><input type="checkbox" id="tm-head"${tipAttr(HEAD_TIP)}>` +
@@ -47,6 +60,7 @@ function modelHeaderHtml() {
     h("chat", "Chat", "Whether the model can chat (text in, text out): the server declares it (hollow check), or an earlier run showed it (solid check). A cross: the server says it cannot (embedding models). Sort: ascending puts the models that can first.", "cap") +
     h("vision", "Vis.", "Whether the model can read images: the server declares it (hollow check) or an earlier run tested it (solid check); a cross = it cannot; a dash = not known. Sort: ascending puts the models that can first.", "cap") +
     h("tools", "Tools", "Whether the model can call tools: the server declares it (hollow check) or an earlier run tested it (solid check); a cross = it cannot; a dash = not known. Sort: ascending puts the models that can first.", "cap") +
+    h("gpu", "GPU", GPU_TIP) +
     h("reasoning", "Reasoning", "Whether the model reasons and which levels it accepts - the Q button asks it.") + "<span></span><span></span></div>";
 }
 // a parameter size always in billions ("134.52M" -> "0.13B"), the same rule as the server's (client.billions)
@@ -57,9 +71,9 @@ function billions(text) {
   return b.toFixed(b < 0.1 ? 3 : 2).replace(/0+$/, "").replace(/\.$/, "") + "B";
 }
 // the columns of the model list can be dragged like those of the tables: a grip at the right edge of a header cell, double click = automatic
-const MODEL_COLS = ["--cn", "--cs", "--cq", "--cc", "--cv", "--ct", "--cr"];
+const MODEL_COLS = ["--cn", "--cs", "--cq", "--cc", "--cv", "--ct", "--cg", "--cr"];
 function initModelGrips() {
-  const box = $("t-models"), cells = [...box.querySelectorAll(".mhdr > :nth-child(-n+7)")];
+  const box = $("t-models"), cells = [...box.querySelectorAll(".mhdr:not(.cf-row) > :nth-child(-n+8)")];
   const apply = (w) => MODEL_COLS.forEach((v, i) => { if (w) box.style.setProperty(v, w[i] + "px"); else box.style.removeProperty(v); });
   try { const w = JSON.parse(recall("colw:models") || "null"); if (w && w.length === MODEL_COLS.length) apply(w); } catch (e) { /* no stored widths */ }
   cells.forEach((cell, i) => {
@@ -102,7 +116,20 @@ function renderModelCaps(row) {
       : `<span class="xmark${how === "tested" ? " solid" : ""}" title="${esc(`${what}: not available (${why === "the server declares it" ? "the server does not list it" : why})`)}">✗</span>`;
   });
 }
+// the GPU column: did the model sit completely on the GPU in its newest run on this endpoint that measured the placement?
+const GPU_TIP = "Whether the model sat completely on the GPU in its newest run on this endpoint that measured the placement: a check = 100 % GPU; a cross = part of it ran on the CPU (offload); ? = unclear (the server says 100 % GPU but nvidia-smi or the size of the model file disagree, or the server does not say whether it offloads); a dash = never measured. Sort: ascending puts 100 % GPU first.";
+const GPU_RANK = { full: 1, unclear: 2, partial: 3 };
+function renderModelGpu(row) {
+  const el = row.querySelector(".mgpu"), g = state.modelGpu[row.dataset.model];
+  if (!el) return;
+  if (!g) { el.innerHTML = '<span class="dim" title="never measured: no run of this model on this endpoint recorded the placement">–</span>'; return; }
+  const when = `run #${g.run}${g.started ? ", " + String(g.started).slice(0, 16).replace("T", " ") : ""}`;
+  el.innerHTML = g.state === "full" ? `<span class="cbox ok" title="${esc(`100 % GPU in the newest run (${when}): ${g.note}`)}">✓</span>`
+    : g.state === "partial" ? `<span class="xmark solid" title="${esc(`Not completely on the GPU in the newest run (${when}): ${g.note}`)}">✗</span>`
+    : `<span class="gpuq" title="${esc(`Unclear in the newest run (${when}): ${g.note}`)}">?</span>`;
+}
 const MODEL_SORT_ACC = {
+  gpu: (r) => { const g = state.modelGpu[r.name]; return g ? GPU_RANK[g.state] : null; },
   chat: (r) => { const c = modelCap(r.name, "chat"); return c ? CAP_RANK_LIST[c.join(" ")] : null; },
   vision: (r) => { const c = modelCap(r.name, "vision"); return c ? CAP_RANK_LIST[c.join(" ")] : null; },
   tools: (r) => { const c = modelCap(r.name, "tools"); return c ? CAP_RANK_LIST[c.join(" ")] : null; },
@@ -152,13 +179,13 @@ function modelRowHtml(m, checked, index = 0) {
   return `<div class="mrow" data-model="${esc(m)}" data-i="${index}"><div class="mhead">` +
     `<label title="${esc(m)}"><input type="checkbox" class="mchk" value="${esc(m)}"${checked ? " checked" : ""}>${esc(m)}</label>` +
     `<span class="msize dim">-</span><span class="mquant dim">-</span>` +
-    ["chat", "vision", "tools"].map((k) => `<span class="mcap" data-cap="${k}"></span>`).join("") + `<span class="msum dim"></span>` +
+    ["chat", "vision", "tools"].map((k) => `<span class="mcap" data-cap="${k}"></span>`).join("") + `<span class="mgpu"></span><span class="msum dim"></span>` +
     `<button type="button" class="mbtn mq"${tipAttr(TIPS["t-mq"])}>Q</button>` +
     `<button type="button" class="mbtn mp"${tipAttr(TIPS["t-mp"])}>params</button></div>` +
     `<div class="mpanel" hidden><div class="fields">` +
     `<label>Temperature<input data-p="temperature" placeholder="like whole test"></label>` +
     `<div class="mf">Thinking<details class="tdd"><summary></summary><div class="tlist"><label><input type="checkbox" data-think value="__inherit">like whole test</label>${think}</div></details></div>` +
-    `<label class="mp-numctx">num_ctx<input data-p="num_ctx" placeholder="like whole test"></label>` +
+    `<label class="mp-numctx">num_ctx<input data-p="num_ctx" placeholder="like whole test" list="t-numctx-opts"></label>` +
     `<label>max_tokens <span class="dim">(NOT the context size!)</span><input data-p="max_tokens" placeholder="like whole test"></label>` +
     `<label>Timeout (s)<input data-p="request_timeout" placeholder="like whole test"></label>` +
     `</div><div class="mnote dim"></div></div></div>`;
